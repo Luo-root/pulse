@@ -19,7 +19,13 @@ foreach ($variant in 'base','group') {
     New-Item -ItemType Directory -Path $dir | Out-Null
     tar -xf "$work/base.tar" -C $dir
     if ($variant -eq 'group') {
+        # 输出路径可以位于另一仓库下。将补丁限定在候选副本，避免 Git 按父仓路径跳过文件。
+        git -C $dir init -q
         git -C $dir apply -p2 --unidiff-zero "$PSScriptRoot/group.patch"
+        git -C $dir apply --reverse --check -p2 --unidiff-zero "$PSScriptRoot/group.patch"
+        if (!(Select-String -LiteralPath "$dir/internal/engine/execution.go" -SimpleMatch 'func (e *Execution) awaitGroup(' -Quiet)) {
+            throw '候选副本缺少按首键聚合等待的实现'
+        }
     }
     Copy-Item -LiteralPath "$PSScriptRoot/probe_test.go.txt" -Destination "$dir/internal/engine/m1_probe_test.go"
     go -C $dir test -c -o "$work/$variant.exe" ./internal/engine
