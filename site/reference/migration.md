@@ -10,7 +10,7 @@
 | --- | --- |
 | 选项复用 | `WithAspects`、`WithExecAspects` 和 `WithStreamAspects` 都在创建选项时复制切面列表。改动原切片后应重新创建选项。图构造器会忽略 `nil` 选项。 |
 | 已取消的宿主 | 进入节点业务、接纳新流操作前会复核原始宿主的取消状态，包括排队后。已经取得的交付按原协议处理。成功 `Wait` 后可继续用有效的读取上下文取得 `io.EOF`。 |
-| 受管流 | 把 `WithStreamSource` 从 `ConsumeStream` 移到 `ProduceStream`、`TeeStream` 或 `OpenStream`。启动前订阅未声明或类型不符的出口，用 `errors.Is(err, fault.ErrUndeclared)` 判断。 |
+| 受管流 | 把 `WithStreamSource` 从 `ConsumeStream` 移到 `ProduceStream`、`TeeStream` 或 `OpenStream`。检查点模式下，`TeeStream` 使用默认来源时应省略此选项，显式配置须给出非空 ID。启动前订阅未声明或类型不符的出口，用 `errors.Is(err, fault.ErrUndeclared)` 判断。 |
 | 重试与观测 | 业务错误的 `Is`、`As` 或 `Unwrap` 在引擎检查时触发 panic 会终止重试。修正出错的方法。开启观察和关闭观察时采用相同的判定。 |
 
 ## 对照公开入口

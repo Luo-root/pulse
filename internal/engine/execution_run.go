@@ -51,12 +51,17 @@ func (e *Execution) classifyResult(err error) (error, NodeFinishReason) {
 	return err, reason
 }
 
-// 宿主可能已经唤醒业务函数，而派生的执行和节点取消通知仍在路上。
+// 宿主取消可能尚未传到派生域。宿主 Err 也可能重入 Cancel，因此先调用它，
+// 最后复核本层状态，保留本层已有的超时或取消原因。调用方不能持有状态锁。
 func (e *Execution) contextErr(ctx context.Context) error {
-	if err := ctx.Err(); err != nil || e.hostCtx == nil {
+	var hostErr error
+	if e.hostCtx != nil {
+		hostErr = e.hostCtx.Err()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return e.hostCtx.Err()
+	return hostErr
 }
 
 // cancellationResult 为图级取消补充原因，保留节点错误和标准取消判据。

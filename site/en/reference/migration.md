@@ -10,7 +10,7 @@ The following behavior changes require a minor release during 0.x. Check option 
 | --- | --- |
 | Reusing options | `WithAspects`, `WithExecAspects`, and `WithStreamAspects` copy the aspect list when you create the option. Rebuild it after editing the slice. Graph constructors skip `nil` options. |
 | Host cancellation | The engine checks the original host context before entering node code or admitting new stream work, including after queueing. Settle deliveries already received as usual. After a successful `Wait`, a live read context can still receive `io.EOF`. |
-| Managed streams | Move `WithStreamSource` from `ConsumeStream` to `ProduceStream`, `TeeStream`, or `OpenStream`. Before startup, use `errors.Is(err, fault.ErrUndeclared)` for subscriptions to missing or mistyped outputs. |
+| Managed streams | Move `WithStreamSource` from `ConsumeStream` to `ProduceStream`, `TeeStream`, or `OpenStream`. With checkpoints, omit the option for the default `TeeStream` source or supply a nonempty ID. Before startup, use `errors.Is(err, fault.ErrUndeclared)` for subscriptions to missing or mistyped outputs. |
 | Retry and observation | A panic in `Is`, `As`, or `Unwrap` during engine error inspection stops retries. Correct the faulty method. The decision is the same with and without observation. |
 
 ## Map public entry points

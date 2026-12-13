@@ -103,6 +103,10 @@ func ProduceStream[T any](g *Graph, id, description string, out Key[Stream[T]],
 		if err != nil {
 			return err
 		}
+		// 可靠 Open 已确认并发布端点，等待期间的取消仍应阻止新的生产回调。
+		if err := rc.exec.contextErr(rc.ctx); err != nil {
+			return err
+		}
 		err = fn(rc, writer)
 		if err == fault.ErrStreamStopped && streamWriterStopped(writer) {
 			return nil
@@ -180,7 +184,8 @@ func ConsumeStream[T any](g *Graph, id, description string, in Key[Stream[T]],
 // 分支或来源的真实失败仍保留，不能用正常停止掩盖。
 //
 // 本节点是确定性消息变换，分支默认来源为 "tee/" + id + "/" + keyName，标为可续读：
-// 恢复依赖持久输入和消息原子提交，不保存闭包或调用栈。显式 WithStreamSource 保留原值。
+// 恢复依赖持久输入和消息原子提交，不保存闭包或调用栈。显式 WithStreamSource 保留原值，
+// 在检查点模式下打开写端时，空来源 ID 会被拒绝。
 // WithStreamAspects 进入普通 NewNode 链，WithMessageHandling 只控制每条输入的预算。
 func TeeStream[T any](g *Graph, id, description string, in Key[Stream[T]], outs []Key[Stream[T]],
 	opts ...StreamOption) error {
@@ -204,7 +209,7 @@ func TeeStream[T any](g *Graph, id, description string, in Key[Stream[T]], outs 
 		writers := make([]*StreamWriter[T], len(outs))
 		for i, out := range outs {
 			branch := cfg
-			if branch.checkpointSource == (CheckpointStreamSource{}) {
+			if !branch.sourceSet {
 				branch.checkpointSource = CheckpointStreamSource{ID: "tee/" + id + "/" + out.asRef().name, Resumable: true}
 			}
 			writers[i], err = OpenStream(rc, out, streamOpenOption(branch))

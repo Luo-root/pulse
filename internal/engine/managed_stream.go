@@ -382,6 +382,10 @@ func (s Stream[T]) Stop(rc *RunCtx) error {
 		return nil
 	}
 	state.mu.Unlock()
+	// 等待操作门时可能发生取消。已有的 Stop 幂等返回，新操作在清理交付前复核。
+	if err := rc.streamReadErr(); err != nil {
+		return err
+	}
 	if err := state.checkpointStop(rc); err != nil {
 		return err
 	}

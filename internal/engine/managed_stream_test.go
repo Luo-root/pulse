@@ -662,6 +662,14 @@ func TestManagedHostReceiveAfterExecutionCancellation(t *testing.T) {
 	}
 }
 
+func TestManagedCancelDuringHostSample(t *testing.T) {
+	writer, stream, rc, _ := managedTestEndpoint[int](t, 1)
+	rc.exec.hostCtx = &hostWithErrHook{Context: t.Context(), onErr: sync.OnceFunc(rc.exec.Cancel)}
+	if err := writer.Send(7); !errors.Is(err, context.Canceled) || stream.Snapshot().LastSequence != 0 {
+		t.Fatalf("Send=%v, stream=%+v", err, stream.Snapshot())
+	}
+}
+
 func TestManagedHostCancellationBeforeCapacityReturns(t *testing.T) {
 	writer, stream, writerRC, readerRC := managedTestEndpoint[int](t, 1)
 	// 只取消原始宿主域，固定派生域尚未收到通知的窗口。
@@ -682,6 +690,22 @@ func TestManagedHostCancellationBeforeCapacityReturns(t *testing.T) {
 	}
 	if _, err := stream.Receive(readerRC); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Receive=%v", err)
+	}
+}
+
+func TestManagedStopRechecksHostAfterWaiting(t *testing.T) {
+	writer, stream, _, readerRC := managedTestEndpoint[int](t, 1)
+	host, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	readerRC.exec.hostCtx = host
+	managedTestOK(t, writer.Send(7))
+	managedTestOK(t, stream.state.operation.lock(nil))
+	result := managedTestBlockedSend(t, readerRC, func() error { return stream.Stop(readerRC) })
+	cancel()
+	stream.state.operation.unlock()
+	err := managedTestResult(t, readerRC.ctx, result)
+	if got := stream.Snapshot(); !errors.Is(err, context.Canceled) || got.Stopped || got.InFlight != 1 || got.AckedThrough != 0 {
+		t.Fatalf("Stop=%v, stream=%+v", err, got)
 	}
 }
 

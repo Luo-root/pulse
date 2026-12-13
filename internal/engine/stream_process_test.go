@@ -435,10 +435,13 @@ func checkMessageCanceledCapacityWait(t *testing.T, host bool) {
 	messageTestWait(t, f.sourceRC.Context(), witness.waiting)
 	wantInFlight := 1
 	if host {
-		// 仅宿主已取消，随后旧消息确认让出容量，提交前仍须核对宿主。
-		cancel()
+		// 先取得旧交付，取消后仍可显式 Ack。容量恢复时须拒绝新提交。
 		old, err := f.output.Receive(f.sinkRC)
 		messageTestOK(t, err)
+		cancel()
+		if _, err := f.output.Receive(f.sinkRC); !errors.Is(err, context.Canceled) {
+			t.Fatalf("取消后再次读取应被拒绝，得到 %v", err)
+		}
 		messageTestOK(t, old.Ack())
 		wantInFlight = 0
 	} else {
