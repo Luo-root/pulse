@@ -1,0 +1,102 @@
+diff --git a/source/internal/engine/execution.go b/candidate/internal/engine/execution.go
+index b316276..e439187 100644
+--- a/source/internal/engine/execution.go
++++ b/candidate/internal/engine/execution.go
+@@ -376,0 +377,10 @@ func (e *Execution) start(bindOutputs func() error) error {
++	if !e.mounted && e.checkpoint == nil && len(e.aspects) == 0 && len(e.graph.validation.groups) > 0 {
++		p := e.graph.validation
++		for _, i := range p.immediate {
++			go e.runNode(nodes[i], false)
++		}
++		for _, group := range p.groups {
++			e.awaitGroup(group)
++		}
++		return nil
++	}
+@@ -378 +388 @@ func (e *Execution) start(bindOutputs func() error) error {
+-		go e.runNode(n)
++		go e.runNode(n, false)
+@@ -382,0 +393,62 @@ func (e *Execution) start(bindOutputs func() error) error {
++// 同一首键只要一个等待者。独立读者和切面仍由原路径直接启动。
++func (p *validationPlan) groupReaders(nodes []*Node) {
++	byKey := make(map[keyRef][]int)
++	for i, n := range nodes {
++		if len(n.requires) == 0 || len(n.aspects) != 0 {
++			p.immediate = append(p.immediate, i)
++			continue
++		}
++		k := n.requires[0]
++		byKey[k] = append(byKey[k], i)
++	}
++	for _, group := range byKey {
++		if len(group) == 1 {
++			p.immediate = append(p.immediate, group[0])
++		} else {
++			p.groups = append(p.groups, group)
++		}
++	}
++	if len(p.groups) == 0 {
++		p.immediate = nil
++	}
++}
++
++func (e *Execution) awaitGroup(group []int) {
++	nodes := e.graph.nodes
++	input := e.slotOf(nodes[group[0]].requires[0])
++	if input.hasSourceOrArrival() {
++		for _, i := range group {
++			go e.runNode(nodes[i], false)
++		}
++		return
++	}
++	e.mu.Lock()
++	for _, i := range group {
++		e.states[i].status = NodeStatusWaiting
++	}
++	e.mu.Unlock()
++	// 回调之间允许互相等待。回调完成和首键唤醒，后到的一方负责继续该节点。
++	var arrived []atomic.Bool
++	if e.observer != nil {
++		arrived = make([]atomic.Bool, len(group))
++		for j, i := range group {
++			go func() {
++				n := nodes[i]
++				e.notify(func(o Observer) { o.OnNodeWaiting(e.site, n.id) })
++				if arrived[j].Swap(true) {
++					e.runNode(n, true)
++				}
++			}()
++		}
++	}
++	go func() {
++		// 值、跳过和取消均唤醒。具体结果交给原有 awaitAll 判定。
++		_, _ = input.wait(e.ctx)
++		for j, i := range group {
++			if arrived == nil || arrived[j].Swap(true) {
++				go e.runNode(nodes[i], true)
++			}
++		}
++	}()
++}
++
+diff --git a/source/internal/engine/execution_run.go b/candidate/internal/engine/execution_run.go
+index 3a23c8d..da83665 100644
+--- a/source/internal/engine/execution_run.go
++++ b/candidate/internal/engine/execution_run.go
+@@ -90 +90 @@ func (e *Execution) release() { e.lim.release() }
+-func (e *Execution) runNode(n *Node) {
++func (e *Execution) runNode(n *Node, waiting bool) {
+@@ -110,0 +111,3 @@ func (e *Execution) runNode(n *Node) {
++	if waiting {
++		waited.Store(true)
++	}
+diff --git a/source/internal/engine/validation_plan.go b/candidate/internal/engine/validation_plan.go
+index 0a079a7..14e170d 100644
+--- a/source/internal/engine/validation_plan.go
++++ b/candidate/internal/engine/validation_plan.go
+@@ -33,0 +34,2 @@ type validationPlan struct {
++	immediate  []int
++	groups     [][]int
+@@ -84,0 +87,2 @@ func (g *Graph) freezeValidationLocked() {
++		} else {
++			p.groupReaders(g.nodes)
