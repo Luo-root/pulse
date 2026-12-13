@@ -1,6 +1,6 @@
 //go:build ignore
 
-// 用编译器导出数据检查正式 API，兼容入口直接和对应的正式声明对照。
+// 用编译器导出数据核对公开包的 API 与独立清单。
 package main
 
 import (
@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"go/constant"
 	"go/importer"
 	"go/token"
 	"go/types"
@@ -17,7 +16,6 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"reflect"
 	"slices"
 	"strings"
 )
@@ -33,11 +31,8 @@ func main() {
 	packages := load()
 	root, flow := packages[module], packages[module+"/flow"]
 	constructors := []string{"New", "NewKey", "NewNode", "NewPort", "NewRegistry"}
-	deprecated := []string{"Get", "Graph", "Key", "Node", "RunCtx", "Set"}
-	rootNames := slices.Concat(constructors, deprecated)
-	slices.Sort(rootNames)
-	if !slices.Equal(exports(root), rootNames) {
-		log.Fatalf("根包导出应为五个构造器与六个过渡声明，实际为 %v", exports(root))
+	if !slices.Equal(exports(root), constructors) {
+		log.Fatalf("根包只应导出五个构造器，实际为 %v", exports(root))
 	}
 	for _, name := range constructors {
 		if _, ok := root.Scope().Lookup(name).(*types.Func); !ok {
@@ -49,27 +44,13 @@ func main() {
 			log.Fatalf("构造器 %s 应由根包提供", name)
 		}
 	}
-	for _, name := range deprecated {
-		check(root.Scope().Lookup(name), flow.Scope().Lookup(name))
-	}
-	legacy := packages[module+"/core/flow"]
-	if legacy.Name() != "pulse" || packages[module+"/core/errors"].Name() != "errors" {
-		log.Fatal("旧包的默认导入名发生变化")
-	}
-	compare(legacy, flow, root, constructors)
-	compare(packages[module+"/core/errors"], packages[module+"/fault"], nil, nil)
 
 	var current bytes.Buffer
 	for _, path := range slices.Sorted(maps.Keys(packages)) {
 		pkg := packages[path]
-		if pkg == legacy || pkg == packages[module+"/core/errors"] {
-			continue
-		}
 		fmt.Fprintf(&current, "package %s // %s\n\n", pkg.Name(), pkg.Path())
 		for _, name := range exports(pkg) {
-			if pkg != root || !slices.Contains(deprecated, name) {
-				describe(&current, pkg.Scope().Lookup(name))
-			}
+			describe(&current, pkg.Scope().Lookup(name))
 		}
 		fmt.Fprintln(&current)
 	}
@@ -128,7 +109,7 @@ func load() map[string]*types.Package {
 		}
 		packages[pkg.Path()] = pkg
 	}
-	for _, dir := range []string{"", "/flow", "/fault", "/core/flow", "/core/errors"} {
+	for _, dir := range []string{"", "/flow", "/fault", "/observe", "/yaml"} {
 		if packages[module+dir] == nil {
 			log.Fatalf("缺少公开包 %s%s", module, dir)
 		}
@@ -138,54 +119,6 @@ func load() map[string]*types.Package {
 
 func exports(pkg *types.Package) []string {
 	return slices.DeleteFunc(pkg.Scope().Names(), func(name string) bool { return !token.IsExported(name) })
-}
-
-func compare(legacy, owner, root *types.Package, constructors []string) {
-	if len(exports(legacy)) != len(exports(owner))+len(constructors) {
-		log.Fatalf("%s 的导出数量与正式入口不一致", legacy.Path())
-	}
-	for _, name := range exports(legacy) {
-		provider := owner
-		if slices.Contains(constructors, name) {
-			provider = root
-		}
-		check(legacy.Scope().Lookup(name), provider.Scope().Lookup(name))
-	}
-}
-
-func check(old, current types.Object) {
-	if reflect.TypeOf(old) != reflect.TypeOf(current) {
-		log.Fatalf("%s 缺少同种类的正式入口", old)
-	}
-	target := current.Type()
-	if alias, ok := old.(*types.TypeName); ok && alias.IsAlias() {
-		// 泛型别名各有自己的类型参数，用同一组参数实例化后比较身份。
-		params := alias.Type().(*types.Alias).TypeParams()
-		if params.Len() > 0 {
-			owner, ok := target.(*types.Alias)
-			if !ok || owner.TypeParams().Len() != params.Len() {
-				log.Fatalf("兼容别名 %s 的类型参数数量发生变化", old)
-			}
-			var args []types.Type
-			for index := range params.Len() {
-				if !types.Identical(params.At(index).Constraint(), owner.TypeParams().At(index).Constraint()) {
-					log.Fatalf("兼容别名 %s 的类型约束与 %s 不一致", old, current)
-				}
-				args = append(args, params.At(index))
-			}
-			var err error
-			target, err = types.Instantiate(nil, target, args, true)
-			if err != nil {
-				log.Fatal(err)
-			}
-		}
-	}
-	if !types.Identical(old.Type(), target) {
-		log.Fatalf("兼容声明 %s 与 %s 类型不同", old, current)
-	}
-	if value, ok := old.(*types.Const); ok && !constant.Compare(value.Val(), token.EQL, current.(*types.Const).Val()) {
-		log.Fatalf("兼容常量 %s 与 %s 值不同", old, current)
-	}
 }
 
 func describe(out *bytes.Buffer, obj types.Object) {

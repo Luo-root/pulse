@@ -34,25 +34,3 @@ func NewPort[T any](k flow.Key[T]) flow.Port {
 func NewRegistry() *flow.Registry {
 	return engine.NewRegistry()
 }
-
-// Deprecated: 请使用 [flow.Graph]。
-type Graph = flow.Graph
-
-// Deprecated: 请使用 [flow.Key]。
-type Key[T any] = flow.Key[T]
-
-// Deprecated: 请使用 [flow.Node]。
-type Node = flow.Node
-
-// Deprecated: 请使用 [flow.RunCtx]。
-type RunCtx = flow.RunCtx
-
-// Deprecated: 请使用 [flow.Get]。
-func Get[T any](rc *flow.RunCtx, k flow.Key[T]) (T, error) {
-	return flow.Get(rc, k)
-}
-
-// Deprecated: 请使用 [flow.Set]。
-func Set[T any](rc *flow.RunCtx, k flow.Key[T], v T) error {
-	return flow.Set(rc, k, v)
-}

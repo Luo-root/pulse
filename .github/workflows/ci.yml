@@ -33,7 +33,7 @@ jobs:
         run: go build ./...
       - name: Vet
         run: go vet ./...
-      - name: 核对公开声明、方法文档和兼容签名
+      - name: 核对公开声明、方法文档与 API 清单
         run: |
           go run ./scripts/genfacade.go -check
           go run ./scripts/checkapi.go
@@ -64,9 +64,7 @@ jobs:
           check_deps . "$flow" "$engine" "$fault"
           check_deps ./observe "$flow" "$engine" "$fault"
           check_deps ./yaml "$root" "$flow" "$engine" "$fault" 'gopkg.in/yaml.v3'
-          check_deps ./core/flow "$root" "$flow" "$engine" "$fault"
-          check_deps ./core/errors "$fault"
-          for pkg in . ./flow ./observe ./yaml ./core/flow; do
+          for pkg in . ./flow ./observe ./yaml; do
             imports="$(go list -f '{{join .Imports " "}}' "$pkg")"
             if [[ "$pkg" != . && "$pkg" != ./flow && " $imports " == *" $engine "* ]]; then
               printf '%s 绕过公开入口直接依赖引擎\n' "$pkg" >&2
@@ -237,7 +235,7 @@ jobs:
     timeout-minutes: 15
     env:
       GOWORK: "off"
-      DURABLE_SHA: 7f0152a19e33cea8d42e3d740c649380d1de2aed # Durable 历史定义兼容与输入重建
+      DURABLE_SHA: 1602099beeb288704b44d07c2b062138e60ea4f3 # Durable 使用 pulse、flow 和 fault 公开入口
     defaults:
       run:
         shell: pwsh

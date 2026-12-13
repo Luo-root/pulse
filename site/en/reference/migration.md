@@ -1,6 +1,6 @@
 # Migration
 
-Check the source selected by your application, then update imports and call sites. Each release tag carries its own installation and migration notes. [Installation and versions](../guide/installation.md) · [Release history](https://github.com/Luo-root/pulse/releases)
+**This upgrade breaks source compatibility.** Pulse has removed `core/flow` and `core/errors`. The root package `pulse` exports only `New`, `NewNode`, `NewKey`, `NewPort`, and `NewRegistry`. Update application code, tests, and extensions that use the removed entries together. [Installation and versions](../guide/installation.md) · [Release history](https://github.com/Luo-root/pulse/releases)
 
 ## Map public entry points
 
@@ -12,9 +12,9 @@ Check the source selected by your application, then update imports and call site
 | `core/errors` or earlier root-package error contracts | `github.com/Luo-root/pulse/fault` | Match sentinels, inspect structured errors, and classify causes |
 | `observe`, `yaml` | Original paths | Record events and assemble declarative workflows |
 
-`core/flow`, `core/errors`, and the six moved root declarations are marked `Deprecated` for one minor version and scheduled for removal in the following minor. You can migrate one file at a time. The default package name of `core/flow` is also `pulse`, so give the old import an alias if the same file imports the root package.
+The old `core/flow` package also used `pulse` as its default name. Check the import path in each file before changing calls. For example, create a key with `pulse.NewKey[int]`, use `flow.Key[int]` in signatures, and call `flow.Get` and `flow.Set` in node callbacks. `Add`, `Validate`, and `NewExecution` are methods of `Graph`. `Start` and `Wait` are methods of `Execution`. [Complete example](../guide/quickstart.md)
 
-Existing calls to `pulse.New`, `pulse.NewNode`, and `pulse.NewKey` continue to work. `pulse.NewNode` accepts key references returned by `flow.Requires`, `flow.Provides`, and `Registry.ResolveKey`. `Add`, `Validate`, and `NewExecution` are methods of `Graph`. `Start` and `Wait` are methods of `Execution`. See the [quick start](../guide/quickstart.md) for a complete program.
+If the compiler still reports a missing package, follow the import chain in the diagnostic. Durable users need the root module and each selected storage or distributed module to use the new imports. Run `go list -m all` in each application module to confirm the selected versions, then run `go test ./...`.
 
 Run `go doc github.com/Luo-root/pulse/flow Graph` in your application module to see the method signatures and documentation for `Graph`. Go limits individual method lookups on aliases. Looking up the type shows the synchronized `Add` and `Validate` contracts in the public package. [flow reference](../packages/flow/)
 
@@ -25,6 +25,8 @@ Use `errors.Is(err, fault.ErrSkipped)` to match the skip sentinel and `errors.As
 The writable sentinel variables in early root packages are now constants with an `Error()` method. Define application errors separately. Encoding a sentinel directly as JSON or YAML now produces an error string instead of an empty object. This includes cases where `Snapshot().Graph.Err` or `observe.Record.Err` holds a sentinel. Define an explicit error field when exposing a fixed wire format. The built-in `SlogSink` and `LineSink` use error text.
 
 ## Type tags and stored runs
+
+Update Go imports and calls only. Historical paths in stored type tags contribute to definition fingerprints. Keep the original values in YAML and persisted records.
 
 1. **Check YAML.** Use `reg.TypeTagOf(name)` to generate `requires[].type`, `provides[].type`, and `seeds[].key.type`. For example, `flow.Site` uses `pulse.Site`, `flow.Stream[int]` uses `pulse.Stream[int]`, and `fault.CheckpointError` uses `errors.CheckpointError`. In an application type such as `Payload[flow.Site]`, the type argument can still include `github.com/Luo-root/pulse/core/flow.Site`. The registry accepts known historical spellings for the registered type. Use one spelling throughout each key and its connected ports, then check the configuration with `yaml.Load` and the real registry. `yaml.Analyze` uses the labels present in the document.
 2. **Check reflection and encoding.** Aliases preserve assignability and method sets. `reflect.Type.PkgPath()` reports the defining package, and `reflect.Type.String()` can differ from the stable tag. If your application encodes interface values with Gob, configure the stored name explicitly. For data written under the original root name, use `gob.RegisterName("github.com/Luo-root/pulse.Site", flow.Site{})` on both the reader and writer. Gob shares one registry across a process. Registering multiple names for the same type causes a panic.
@@ -44,8 +46,6 @@ if err := report.Err(); err != nil {
 }
 ```
 
-Callers migrating from v0.5.2 can replace `g.Validate()` with `g.Validate().Err()` where they only need the first blocking error.
-
 ## Node sugar constructors gain a description
 
 `Join`, `FanOut`, `Produce`, `Consume`, and `Tee` now take `description string` after `g, id`. Add a business description or `""` after the node ID; shift the remaining arguments one position to the right. Callbacks, aspects, and stream options keep their meanings.
@@ -59,8 +59,6 @@ Tee(g, id, description, in, outs, opts...)
 ```
 
 These show argument shapes. Every FanOut worker shares the description and retains its existing `id-1` through `id-N` identity. The description is static metadata in Topology / Snapshot, with no runtime setter.
-
-These signatures are part of the v0.5.2 API. Use [matching local source](../guide/installation.md) when testing development changes.
 
 ## Local aspect options for stream nodes
 
@@ -88,7 +86,7 @@ Sub has no aggregate input gate. All skipped inlets still create a child whose i
 
 ## Migrate object responsibilities first
 
-| Concern | Before migration | v0.5.2 |
+| Concern | Before migration | Current usage |
 |---|---|---|
 | Graph | One run's definition, slots, context, and error | Reusable static definition |
 | Context | Bound when constructing the graph | Supplied to NewExecution or Run |
@@ -162,8 +160,6 @@ Timeout cancels its inner context at expiry and waits for the body to exit. Code
 `observe.AppendTextValue` now checks non-ASCII text using the same rules as slog.TextHandler: Unicode whitespace, non-printable characters and invalid UTF-8 trigger Go string quoting and escaping. For example, `a…b` containing U+0085, U+009B, U+2028 or U+00A0 is quoted with that character escaped, and byte FF is encoded as `\xff`. The valid replacement character U+FFFD also conservatively triggers quoting. Ordinary Chinese text and printable emoji retain their original output.
 
 The rule applies to attribute keys and string values, source, host, error, trace, and host renderers using these primitives. Corresponding fragments from the built-in LineSink and AppendTextValue / AppendAttrs / AppendAttrsExcept remain byte-identical. Text-log parsers and fixed-output assertions should update expectations for these inputs and decode quoted fields as Go string literals.
-
-v0.5.2 uses these text-encoding rules; update log parsers and fixed-output tests when migrating.
 
 ## Migrate YAML and recovery integrations
 

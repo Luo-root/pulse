@@ -1,6 +1,6 @@
 # 迁移指南
 
-先确认应用使用的源码，再更新导入和调用。已发布版本的安装说明及历史变更可在对应标签下查阅。 [安装与版本](../guide/installation.md) · [发布记录](https://github.com/Luo-root/pulse/releases)
+**这次升级会影响源码编译。** `core/flow` 和 `core/errors` 已移除。根包 `pulse` 只导出 `New`、`NewNode`、`NewKey`、`NewPort`、`NewRegistry`。升级时同步修改应用、测试和依赖这些入口的扩展包。 [安装与版本](../guide/installation.md) · [发布记录](https://github.com/Luo-root/pulse/releases)
 
 ## 对照公开入口
 
@@ -12,9 +12,9 @@
 | `core/errors` 或更早根包里的错误契约 | `github.com/Luo-root/pulse/fault` | 哨兵、错误类型和原因判据 |
 | `observe`、`yaml` | 原导入路径 | 观测记录与声明式装配 |
 
-`core/flow`、`core/errors` 以及根包移出的六项声明标记为 `Deprecated`，过渡期为一个 minor 版本，计划在下一个 minor 删除。过渡期可以按文件迁移。旧 `core/flow` 的默认包名也是 `pulse`，同一文件中同时使用新旧导入时，请为旧包指定别名。
+旧 `core/flow` 的默认包名也是 `pulse`。先检查文件的导入路径，再按用途调整调用。例如，用 `pulse.NewKey[int]` 创建键，在函数签名里写 `flow.Key[int]`，在节点回调里用 `flow.Get` 和 `flow.Set`。`Add`、`Validate`、`NewExecution` 属于 `Graph`，`Start` 和 `Wait` 属于 `Execution`。 [完整示例](../guide/quickstart.md)
 
-原有 `pulse.New`、`pulse.NewNode`、`pulse.NewKey` 调用可以继续使用。`flow.Requires`、`flow.Provides` 和 `Registry.ResolveKey` 返回的键引用都可以传给 `pulse.NewNode`。`Add`、`Validate`、`NewExecution` 是 `Graph` 的方法。`Start` 和 `Wait` 是 `Execution` 的方法。完整示例见[快速开始](../guide/quickstart.md)。
+如果编译器仍报告找不到旧包，检查报错的导入链。使用 Durable 时，根模块和启用的存储或分布式子模块都需要使用新入口。在各应用模块内运行 `go list -m all` 确认实际版本，再运行 `go test ./...`。
 
 在应用模块内用 `go doc github.com/Luo-root/pulse/flow Graph` 查看 `Graph` 的方法签名和说明。Go 对别名的单方法查询有限制，查询类型名可以直接读到随公开包同步的 `Add` 和 `Validate` 契约。 [flow 包参考](../packages/flow/)
 
@@ -25,6 +25,8 @@
 早期根包的可赋值哨兵现为带 `Error()` 方法的常量。应用业务错误应独立定义。直接把哨兵编码为 JSON 或 YAML 时，结果从空对象变为错误字符串，影响例如直接编码的 `Snapshot().Graph.Err` 和 `observe.Record.Err`。需要固定格式时请显式定义应用的错误字段。内置 `SlogSink` 和 `LineSink` 使用错误文本。
 
 ## 类型标签与历史记录
+
+迁移只改 Go 导入和调用。持久化类型标签中的历史路径参与定义指纹计算。请保留 YAML 和存储记录中的原值。
 
 1. **检查 YAML。** 使用 `reg.TypeTagOf(name)` 生成 `requires[].type`、`provides[].type` 和 `seeds[].key.type`。例如 `flow.Site` 的标签为 `pulse.Site`，`flow.Stream[int]` 为 `pulse.Stream[int]`，`fault.CheckpointError` 为 `errors.CheckpointError`。应用泛型 `Payload[flow.Site]` 的类型参数仍可含 `github.com/Luo-root/pulse/core/flow.Site`。登记表按键的真实类型识别已知旧拼写。给同一个键和相连端口统一使用同一标签，再通过 `yaml.Load` 核对实际登记表。`yaml.Analyze` 使用文档中的标签做静态分析。
 2. **检查反射和编码。** 方法和赋值沿用同一类型身份。`reflect.Type.PkgPath()` 指向类型的定义包，`reflect.Type.String()` 也可能与稳定标签不同。若宿主使用 Gob 对接口值编码，按实际落盘的名字显式注册。例如，旧数据中使用了根包名时，读写端使用 `gob.RegisterName("github.com/Luo-root/pulse.Site", flow.Site{})`。Gob 的注册表由进程共享，同一类型登记多个名字会 panic。
@@ -44,8 +46,6 @@ if err := report.Err(); err != nil {
 }
 ```
 
-从 v0.5.2 迁移时，只需要首个阻断错误的调用方可将 `g.Validate()` 改为 `g.Validate().Err()`。
-
 ## 节点语法糖增加说明参数
 
 `Join`、`FanOut`、`Produce`、`Consume`、`Tee` 现在统一在 `g, id` 后接 `description string`。已有调用在节点 ID 后补业务说明或 `""`，原来的后续参数整体右移一位；回调、切面和流选项的含义不变。
@@ -59,8 +59,6 @@ Tee(g, id, description, in, outs, opts...)
 ```
 
 这些是参数形状示意。`FanOut` 的所有 worker 使用同一份说明，仍以原有的 `id-1` 至 `id-N` 区分。说明只作为静态元数据出现在 Topology / Snapshot；没有运行时 Setter。
-
-这些签名属于 v0.5.2 API。试用尚未合并的修改时，使用[对应本地源码](../guide/installation.md)，不要只修改示例而继续使用不匹配的依赖。
 
 ## 流节点增加本地切面选项
 
@@ -88,7 +86,7 @@ Sub 无整体输入门，全入口 skip 仍创建 child，独立自产分支可�
 
 ## 先迁移对象职责
 
-| 关注点 | 迁移前 | v0.5.2 |
+| 关注点 | 迁移前 | 当前用法 |
 |---|---|---|
 | Graph | 一次运行的定义、槽位、上下文与错误 | 可复用的静态定义 |
 | 上下文 | 创建图时绑定 | 创建 Execution 或调用 Run 时传入 |
@@ -162,8 +160,6 @@ Timeout 在到期后取消内层并等待体退出。原来依赖“时限到达
 `observe.AppendTextValue` 现在按 slog.TextHandler 的口径检查非 ASCII 文本：Unicode 空白、不可打印字符和非法 UTF-8 会触发 Go 字符串引号与转义。例如，含 U+0085、U+009B、U+2028 或 U+00A0 的 `a…b` 会加引号并转义该字符，字节 FF 编码为 `\xff`。合法的替换字符 U+FFFD 也会保守地触发引号；普通中文和可打印 emoji 保持原样。
 
 这条规则同时用于属性键与字符串值、source、host、error、trace，以及调用这些原语的宿主渲染器。内置 LineSink 与 AppendTextValue / AppendAttrs / AppendAttrsExcept 的相应片段保持逐字节一致。解析文本日志或比较固定输出的调用方，应更新包含这些输入的预期值，并按 Go 字符串字面量解码带引号的字段。
-
-v0.5.2 使用上述文本编码规则；迁移时请同步更新日志解析和固定输出测试。
 
 ## 迁移 YAML 与恢复集成
 

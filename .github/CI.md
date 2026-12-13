@@ -10,7 +10,7 @@
 | [`benchmark-correctness`](workflows/ci.yml) | 同上；Ubuntu，`benchmarks/dag`；非必需。 | `GOWORK=off`，运行该模块的构建、`vet`、`go test -race -count=1 -timeout=180s ./...` 和 `python ../tools/test_tools.py`。 |
 | [`production-correctness`](workflows/ci.yml) | 同上；Ubuntu 与 Windows，`benchmarks/production`；非必需。 | `GOWORK=off`，运行构建、`vet`、`go test -mod=readonly -race -count=1 -timeout=180s ./...`，以及工作流中的采样和汇总测试。 |
 | [`durable-contract`](workflows/ci.yml) | PR、推送到 `main`；Ubuntu 与 Windows；非必需。 | 按工作流的 `DURABLE_SHA` 检出 Durable，用 `go.work` 绑定当前 Pulse、Durable 和 SQLite 模块。日志显示两个检出的提交和三个模块的实际 `Dir`。FileStore 要求子图、失败流、重试观测和嵌套共享 `Open` 取消四项进程恢复全部通过，并通过 `PULSE_TEST_TARGETED_OPEN=1` 启用和核对 `cancel-child-before-write` 子用例。SQLite 执行 `TestSQLiteRuntimeRecovery`。 |
-| [`coverage-report`](workflows/core-coverage.yml) | 目标为 `main` 的 PR，或手动运行；Ubuntu，根目录；非必需。 | 从 `go list ./...` 枚举含生产源码的包，跨包插桩并要求每个包至少命中一条语句。检查范围包含根包、`flow`、`fault`、`internal/engine`、`observe`、`yaml` 及两个兼容包。`pulse-coverage-` 工件（`coverage.out`、`functions.txt`、`summary.md`）上传成功后才显示任务摘要，工件保留 7 天。 |
+| [`coverage-report`](workflows/core-coverage.yml) | 目标为 `main` 的 PR，或手动运行；Ubuntu，根目录；非必需。 | 从 `go list ./...` 枚举含生产源码的包，跨包插桩并要求每个包至少命中一条语句。检查范围包含根包、`flow`、`fault`、`internal/engine`、`observe` 和 `yaml`。`pulse-coverage-` 工件（`coverage.out`、`functions.txt`、`summary.md`）上传成功后才显示任务摘要，工件保留 7 天。 |
 | [`docs-check`](workflows/docs.yml) | 目标为 `main` 的 PR，不限路径；Ubuntu；必需。 | 根目录跑 `GOWORK=off go test -mod=readonly -count=1 -run '^TestDocsExample' .`，在 `site/` 用 Node 22 跑 `npm ci`、`npm run build`。看签名或站点构建步骤，不生成发布工件。 |
 | [`windows-core`](workflows/core-windows.yml) | 目标为 `main` 的 PR；Windows，根目录；非必需。 | 设置 `GOWORK=off`、`GOFLAGS=-mod=readonly` 后跑 `go test -v -count=1 ./...`；从步骤日志核对 Go 版本及实际用例，不等同于 Windows 生产适配器检查或 Ubuntu 全量竞态。 |
 | [`site`](workflows/site.yml) | 命中 README、站点或工作流路径的 PR、`main` 推送；手动发布请选择 `main`；`site`；非必需。 | Node 22，`npm ci`、`npm run build`；PR 只构建和上传校验工件。只有部署任务拥有 Pages 和 OIDC 写权限，且发布须通过 `github-pages` 环境的 `main` 分支规则。`docs-check` 仍独立检查签名和站点构建。 |
@@ -28,13 +28,14 @@
 ```bash
 GOWORK=off GOFLAGS=-mod=readonly go list -f '{{join .Imports " "}}' .
 GOWORK=off GOFLAGS=-mod=readonly go list -deps -f '{{if and .DepOnly (not .Standard)}}{{.ImportPath}}{{end}}' .
+GOWORK=off GOFLAGS=-mod=readonly go list -deps -f '{{if and .DepOnly (not .Standard)}}{{.ImportPath}}{{end}}' ./flow
 GOWORK=off GOFLAGS=-mod=readonly go list -deps -f '{{if and .DepOnly (not .Standard)}}{{.ImportPath}}{{end}}' ./internal/engine
 GOWORK=off GOFLAGS=-mod=readonly go list -deps -f '{{if and .DepOnly (not .Standard)}}{{.ImportPath}}{{end}}' ./fault
 GOWORK=off GOFLAGS=-mod=readonly go list -deps -f '{{if and .DepOnly (not .Standard)}}{{.ImportPath}}{{end}}' ./observe
 GOWORK=off GOFLAGS=-mod=readonly go list -deps -f '{{if and .DepOnly (not .Standard)}}{{.ImportPath}}{{end}}' ./yaml
 ```
 
-根包使用 `flow` 和 `internal/engine`，后者只依赖标准库和 `fault`。`observe` 读 `flow` 事件，`yaml` 使用 `pulse`、`flow`、`fault` 和 `gopkg.in/yaml.v3`。CI 检查直接导入与依赖闭包。运行 `go run ./scripts/genfacade.go -check` 校验生成的公开入口和方法说明，运行 `go run ./scripts/checkapi.go` 校验编译器导出清单及旧路径可组合性。
+根包使用 `flow` 和 `internal/engine`，后者只依赖标准库和 `fault`。`observe` 读 `flow` 事件，`yaml` 使用 `pulse`、`flow`、`fault` 和 `gopkg.in/yaml.v3`。CI 检查直接导入与依赖闭包。运行 `go run ./scripts/genfacade.go -check` 校验 `flow` 的声明和方法说明，运行 `go run ./scripts/checkapi.go` 核对根包的五个构造器和所有公开包的[导出清单](../testdata/api.golden)。
 
 CI 的 Core 竞态测试加 `-json`，原 Go 退出码仍决定测试结果。任务摘要列出包级结果或失败包与用例。
 仅竞态测试步骤失败时上传诊断，保留 7 天：`pulse-core-test-logs-` 工件的 `stdout.jsonl` 为原始测试与构建事件，
