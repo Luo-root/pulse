@@ -235,7 +235,7 @@ jobs:
     timeout-minutes: 15
     env:
       GOWORK: "off"
-      DURABLE_SHA: ad1fe3fa59549040d07766c79e8d407ad600c08a # Durable 使用 pulse、flow 和 fault 公开入口
+      DURABLE_SHA: 1602099beeb288704b44d07c2b062138e60ea4f3 # Durable 使用 pulse、flow 和 fault 公开入口
     defaults:
       run:
         shell: pwsh
