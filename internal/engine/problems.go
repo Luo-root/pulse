@@ -281,7 +281,7 @@ func (g *Graph) sccWitness(d depGraph, comp []int) error {
 		next, key := -1, ""
 		for _, e := range d.out[cur] {
 			if _, ok := inComp[e.to]; ok {
-				next, key = e.to, e.keys[0]
+				next, key = e.to, e.label
 				break
 			}
 		}

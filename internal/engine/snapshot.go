@@ -94,7 +94,7 @@ type Snapshot struct {
 }
 
 // nodeRuntime 只属于一份 Execution，由 e.mu 保护；定义 Node 上没有运行状态。
-// 以定义指针定位，输出始终按定义声明序，而非 map 迭序。
+// 下标由所属图的声明顺序决定，同一节点可在不同图中处于不同位置。
 type nodeRuntime struct {
 	status NodeStatus
 	child  *Execution
@@ -111,16 +111,33 @@ func (e *Execution) Snapshot() *Snapshot {
 	}
 	g := e.graph
 	g.mu.Lock()
-	nodes := append([]*Node(nil), g.nodes...)
+	nodes := g.nodes
 	out := &Snapshot{
 		Graph: GraphState{ID: g.id, Description: g.desc, Execution: e.site.Execution, Path: e.site.Path},
 		Nodes: make([]NodeState, len(nodes)),
 	}
+	keyCount := 0
+	for _, n := range nodes {
+		keyCount += len(n.requires) + len(n.provides)
+	}
+	keys := make(viewBuffer[KeyState], keyCount)
+	remaining := keys
+	keyStates := func(refs []keyRef, sourced bool) []KeyState {
+		if len(refs) == 0 {
+			return nil
+		}
+		group := remaining.take(len(refs))
+		for i, ref := range refs {
+			k := g.keyShape(ref, sourced)
+			group[i] = KeyState{Name: k.Name, Type: k.Type, From: k.From, State: SlotStatePending}
+		}
+		return group
+	}
 	for i, n := range nodes {
 		out.Nodes[i] = NodeState{
 			ID: n.id, Description: n.desc,
-			Inputs:  snapshotKeyShapes(g.keyShapes(n.requires, true)),
-			Outputs: snapshotKeyShapes(g.keyShapes(n.provides, false)),
+			Inputs:  keyStates(n.requires, true),
+			Outputs: keyStates(n.provides, false),
 		}
 	}
 	g.mu.Unlock()
@@ -133,8 +150,11 @@ func (e *Execution) Snapshot() *Snapshot {
 		out.Graph.Status = GraphStatusRunning
 	}
 	done, reason := e.done, e.errReason
-	for i, n := range nodes {
-		state := e.states[n]
+	for i := range out.Nodes {
+		var state nodeRuntime
+		if e.started {
+			state = e.states[i]
+		}
 		if state.status == "" {
 			state.status = NodeStatusPending
 		}
@@ -148,38 +168,20 @@ func (e *Execution) Snapshot() *Snapshot {
 		out.Graph.Status = GraphStatus(reason)
 	}
 
-	// 只复制已存在的槽位指针。不能走 slotOf：观察晚加的键不该凭空创建运行状态。
+	// 按快照顺序取已有槽位，晚加的键仍可处于 pending。放开表锁后再采样各槽。
+	slots := make([]*slot, len(keys))
 	e.slotsMu.Lock()
-	slots := make(map[string]*slot, len(e.slots))
-	for name, s := range e.slots {
-		slots[name] = s
+	for i := range keys {
+		slots[i] = e.slots[keys[i].Name]
 	}
 	e.slotsMu.Unlock()
-	for i := range out.Nodes {
-		readKeyStates(out.Nodes[i].Inputs, slots)
-		readKeyStates(out.Nodes[i].Outputs, slots)
-	}
-	return out
-}
-
-func snapshotKeyShapes(shapes []KeyShape) []KeyState {
-	if len(shapes) == 0 {
-		return nil
-	}
-	out := make([]KeyState, len(shapes))
-	for i, k := range shapes {
-		out[i] = KeyState{Name: k.Name, Type: k.Type, From: k.From, State: SlotStatePending}
-	}
-	return out
-}
-
-func readKeyStates(keys []KeyState, slots map[string]*slot) {
-	for i := range keys {
-		if s := slots[keys[i].Name]; s != nil {
+	for i, s := range slots {
+		if s != nil {
 			state, _ := s.snapshot()
 			keys[i].State = publicSlotState(state)
 		}
 	}
+	return out
 }
 
 func publicSlotState(state slotState) SlotState {
@@ -197,13 +199,9 @@ func publicSlotState(state slotState) SlotState {
 // waiting/running 的次数闸仍由 runNode 管住，Retry 不会让状态倒退。
 func (e *Execution) recordNodeState(n *Node, status NodeStatus, err error) {
 	e.mu.Lock()
-	if e.states == nil {
-		e.states = make(map[*Node]nodeRuntime)
-	}
-	state := e.states[n]
+	state := &e.states[e.graph.nodeIDs[n.id]]
 	state.status = status
 	state.err = err
-	e.states[n] = state
 	e.mu.Unlock()
 }
 
@@ -215,12 +213,7 @@ func (e *Execution) finishNode(n *Node, reason NodeFinishReason, err error) {
 // recordChild 在子执行创建后、Start 前存句柄；失败/取消仍可追踪最后一次尝试。
 func (e *Execution) recordChild(n *Node, child *Execution) {
 	e.mu.Lock()
-	if e.states == nil {
-		e.states = make(map[*Node]nodeRuntime)
-	}
-	state := e.states[n]
-	state.child = child
-	e.states[n] = state
+	e.states[e.graph.nodeIDs[n.id]].child = child
 	e.mu.Unlock()
 }
 

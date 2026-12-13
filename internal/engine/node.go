@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -25,11 +26,10 @@ type Node struct {
 	desc     string
 	requires []keyRef
 	provides []keyRef
-	// provided 只为多输出节点索引静态写权限；单输出直接比较，不另建 map。
-	// 构造后只读，跨 Execution 共享，不包含槽位或业务值。
-	provided map[string]struct{}
-	run      func(*RunCtx) error
-	aspects  []Aspect
+	// access 按键名和类型索引声明，值为是否可写。单入单出直接查声明。
+	access  map[keyRef]bool
+	run     func(*RunCtx) error
+	aspects []Aspect
 	// streamKind 非空表示这个节点是流式糖装出来的（"produce" / "consume" /
 	// "tee"）。Start 的流式校验要按它认流节点：名额是**同时活着**的约束，
 	// 而糖在装配那一刻看不全整张图。手写节点为空串。
@@ -115,10 +115,13 @@ func NewNode(id, description string, requires, provides []KeyRef, run func(*RunC
 		run:      run,
 		aspects:  append([]Aspect(nil), aspects...),
 	}
-	if len(n.provides) > 1 {
-		n.provided = make(map[string]struct{}, len(n.provides))
+	if len(n.requires) > 1 || len(n.provides) > 1 {
+		n.access = make(map[keyRef]bool, len(n.requires)+len(n.provides))
+		for _, ref := range n.requires {
+			n.access[ref] = false
+		}
 		for _, ref := range n.provides {
-			n.provided[ref.name] = struct{}{}
+			n.access[ref] = true
 		}
 	}
 	return n
@@ -139,7 +142,6 @@ type RunCtx struct {
 	cancel        context.CancelFunc
 	controlCtx    context.Context
 	controlCancel context.CancelFunc
-	allowed       map[string]keyRef // name → 声明过的 key
 	// writes 是**当前写暂存**：nil 时 `Set` / `Skip` 直写执行槽位。
 	//
 	// `Retry` 为每次尝试开一层暂存，边界是它包住的 `next`（含更内层切面）；外层切面的
@@ -194,13 +196,6 @@ func newRunCtx(e *Execution, n *Node, parent context.Context) *RunCtx {
 	if e.checkpoint != nil {
 		control, controlCancel = context.WithCancel(e.controlCtx)
 	}
-	allowed := make(map[string]keyRef, len(n.requires)+len(n.provides))
-	for _, k := range n.requires {
-		allowed[k.name] = k
-	}
-	for _, k := range n.provides {
-		allowed[k.name] = k
-	}
 	return &RunCtx{
 		exec:          e,
 		node:          n,
@@ -208,7 +203,6 @@ func newRunCtx(e *Execution, n *Node, parent context.Context) *RunCtx {
 		cancel:        cancel,
 		controlCtx:    control,
 		controlCancel: controlCancel,
-		allowed:       allowed,
 		advance:       &advanceLedger{},
 		streams:       &nodeStreams{exec: e, ctx: ctx},
 		lease:         &runLease{pool: e.lim},
@@ -337,9 +331,8 @@ func (rc *RunCtx) NodeID() string {
 	return rc.node.id
 }
 
-// Fork 只派生取消上下文，不复制写入目标、推进账或声明权限：
-// allowed / writes / advance 与父层共享。切面用它打断 Wait，不是独立写入事务——
-// 想开一条独立的事务边界是 `Retry` 的事（它换的是 `writes` 这条链）。
+// Fork 派生可单独取消的上下文，与父层共享节点权限、当前写入目标和推进记录。
+// 切面可取消派生上下文来打断等待。需要隔离每次尝试的写入时使用 Retry。
 func (rc *RunCtx) Fork() *RunCtx {
 	cp := *rc
 	cp.ctx, cp.cancel = context.WithCancel(rc.ctx)
@@ -360,20 +353,24 @@ func (rc *RunCtx) Cancel() {
 	}
 }
 
+func (n *Node) permissions(k keyRef) (declared, writable bool) {
+	if n == nil {
+		return false, false
+	}
+	if n.access != nil {
+		writable, declared = n.access[k]
+		return declared, writable
+	}
+	writable = slices.Contains(n.provides, k)
+	return writable || slices.Contains(n.requires, k), writable
+}
+
 func (rc *RunCtx) must(k keyRef, write bool) error {
-	got, ok := rc.allowed[k.name]
-	if !ok || got.typ != k.typ {
+	declared, writable := rc.node.permissions(k)
+	if !declared {
 		return fmt.Errorf("%w: %s on node %s", fault.ErrUndeclared, k, rc.NodeID())
 	}
-	if write {
-		// 类型已由 allowed 核验；这里仅判该声明是否可写，不逐次扫描 Provides。
-		if len(rc.node.provides) == 1 {
-			if rc.node.provides[0].name == k.name {
-				return nil
-			}
-		} else if _, ok := rc.node.provided[k.name]; ok {
-			return nil
-		}
+	if write && !writable {
 		return fmt.Errorf("%w: %s is not provided by node %s", fault.ErrUndeclared, k, rc.NodeID())
 	}
 	return nil

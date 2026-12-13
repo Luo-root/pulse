@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -129,6 +130,12 @@ func TestSnapshotLifecycleAndObserverOrder(t *testing.T) {
 	if callbacks.Load() != 6 {
 		t.Fatalf("节点回调次数变化: %d", callbacks.Load())
 	}
+	// 追加到某组键时，其他组仍保留各自的状态。
+	after.Nodes[0].Inputs = append(after.Nodes[0].Inputs, KeyState{})
+	after.Nodes[0].Outputs = append(after.Nodes[0].Outputs, KeyState{})
+	if after.Nodes[0].Outputs[0].Name != output.Name() || after.Nodes[1].Inputs[0].Name != output.Name() {
+		t.Fatalf("追加键覆盖了相邻分组: %+v", after.Nodes)
+	}
 	// 改快照的切片不能污染执行，也不能污染下一张快照。
 	after.Nodes[0].ID = "changed"
 	after.Nodes[0].Inputs[0].Name = "changed"
@@ -150,7 +157,7 @@ func TestSnapshotLateDefinitionAndReadOnlySlots(t *testing.T) {
 	e.slotsMu.Lock()
 	after := len(e.slots)
 	e.slotsMu.Unlock()
-	if len(s.Nodes) != 1 || s.Nodes[0].Status != NodeStatusPending || s.Nodes[0].Outputs[0].State != SlotStatePending || before != after {
+	if len(s.Nodes) != 1 || s.Nodes[0].Inputs != nil || s.Nodes[0].Status != NodeStatusPending || s.Nodes[0].Outputs[0].State != SlotStatePending || before != after {
 		t.Fatalf("观察晚加节点不得创建运行槽位: %+v / %d -> %d", s, before, after)
 	}
 	if err := e.Start(); err != nil {
@@ -498,6 +505,9 @@ func TestSnapshotSequentialRunsAndNestedIdentity(t *testing.T) {
 				if s.Nodes[i].Child == nil {
 					t.Fatal("已完成的挂载点缺少子执行")
 				}
+				if id := s.Nodes[i].Child.ID(); !strings.HasPrefix(id, e.ID()+"/"+n.ID+"#") {
+					t.Fatalf("子执行 %q 应在父执行 %q 后只追加当前挂载 %q 和序号", id, e.ID(), n.ID)
+				}
 				check(s.Nodes[i].Child, n.Sub)
 			}
 		}
@@ -523,6 +533,26 @@ func TestSnapshotSequentialRunsAndNestedIdentity(t *testing.T) {
 	check(b, root.Topology())
 	if a.Snapshot().Nodes[0].Child.ID() == b.Snapshot().Nodes[0].Child.ID() {
 		t.Fatal("第二轮复用了第一轮子执行")
+	}
+}
+
+func BenchmarkSnapshotDefinitionReuse(b *testing.B) {
+	g, in, _ := benchmarkDefinitionChain(b, 10000)
+	e, err := g.NewExecution(b.Context(), in)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := e.Start(); err != nil {
+		b.Fatal(err)
+	}
+	if err := e.Wait(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if s := e.Snapshot(); len(s.Nodes) != 10000 || s.Nodes[9999].Outputs[0].State != SlotStateReady {
+			b.Fatal("快照缺少已完成的末节点输出")
+		}
 	}
 }
 

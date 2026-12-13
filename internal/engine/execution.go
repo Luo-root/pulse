@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -67,8 +68,8 @@ type Execution struct {
 	err     error
 	// errReason 与 err 一起锁存；Wait/Snapshot 不再遍历用户 error 的方法。
 	errReason NodeFinishReason
-	// states 是本次运行的节点读数，受 mu 保护；输出顺序由 graph.nodes 决定。
-	states map[*Node]nodeRuntime
+	// states 在启动时按 graph.nodes 的声明顺序分配，受 mu 保护。
+	states []nodeRuntime
 	wg     sync.WaitGroup
 	// 流共享初始化和已接受的宿主可靠操作；入口与封口同用 mu，封口后不再 Add。
 	streamWork    sync.WaitGroup
@@ -109,20 +110,18 @@ func (g *Graph) NewExecution(ctx context.Context, in Inputs, opts ...ExecOption)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return g.newExecution(ctx, ctx, "", "", nil, cfg, in, nil)
+	return g.newExecution(ctx, ctx, "", nil, cfg, in, nil)
 }
 
 // newChildExecution 从挂载节点的上下文派生子执行，并按挂载位置标识这次运行。
 // 子执行先继承父执行的观察者、并发额度和切面，再应用子图的声明。
 func (g *Graph) newChildExecution(rc *RunCtx, in Inputs, bound map[keyRef]*slot) (*Execution, error) {
-	parent := rc.exec
-	path := joinPath(parent.site.Path, rc.node.id)
-	return g.newExecution(rc.ctx, rc.controlCtx, parent.site.Execution, path, parent, execConfig{}, in, bound)
+	return g.newExecution(rc.ctx, rc.controlCtx, rc.node.id, rc.exec, execConfig{}, in, bound)
 }
 
 // newExecution 是两条入口的共用本体。`parent` 为 nil 表示这是根执行（没有可继承的
 // 执行环境，也没有「被谁喂」这回事）。
-func (g *Graph) newExecution(ctx, control context.Context, parentID, path string, parent *Execution, cfg execConfig, in Inputs, bound map[keyRef]*slot) (*Execution, error) {
+func (g *Graph) newExecution(ctx, control context.Context, mount string, parent *Execution, cfg execConfig, in Inputs, bound map[keyRef]*slot) (*Execution, error) {
 	if g == nil {
 		return nil, fmt.Errorf("pulse: nil graph")
 	}
@@ -134,7 +133,7 @@ func (g *Graph) newExecution(ctx, control context.Context, parentID, path string
 
 	e := &Execution{
 		graph:         g,
-		site:          Site{Graph: g.id, Execution: nextExecID(g.id, parentID, path), Path: path},
+		site:          Site{Graph: g.id, Execution: nextExecID(g.id, parent, mount)},
 		ctx:           c,
 		cancel:        cancel,
 		controlCtx:    controlCtx,
@@ -142,6 +141,7 @@ func (g *Graph) newExecution(ctx, control context.Context, parentID, path string
 		mounted:       parent != nil,
 	}
 	if parent != nil {
+		e.site.Path = joinPath(parent.site.Path, mount)
 		e.observer = parent.observer
 		e.lim = parent.lim
 		e.aspects = parent.aspects
@@ -179,12 +179,12 @@ func (g *Graph) newExecution(ctx, control context.Context, parentID, path string
 // nextExecID 拼运行身份：根执行是 `<图 id>#<序号>`，子执行是 `<父执行>/<一步的节点 id>#<序号>`。
 // 序号来自进程内唯一的计数器，所以「同一张图并发跑两次」「同一挂载点重试两次」都拿得到
 // 不同的值；子图挂载节点 id 里不许出现 `/`，所以这个写法不会有歧义。
-func nextExecID(graphID, parentID, path string) string {
-	n := execSeq.Add(1)
-	if parentID == "" {
-		return fmt.Sprintf("%s#%d", graphID, n)
+func nextExecID(graphID string, parent *Execution, mount string) string {
+	seq := strconv.FormatUint(execSeq.Add(1), 10)
+	if parent == nil {
+		return graphID + "#" + seq
 	}
-	return fmt.Sprintf("%s/%s#%d", parentID, path, n)
+	return parent.site.Execution + "/" + mount + "#" + seq
 }
 
 // prepareExecution 在 `g.mu` 里做三件事：算有效配置、判这一次的输入、建槽位表。
@@ -251,11 +251,9 @@ func (g *Graph) prepareExecution(e *Execution, cfg execConfig, in Inputs, bound 
 		return nil, err
 	}
 	e.seeded = seeded
-	// Add 和端口声明在 g.mu 下登记全部键。按唯一键建槽，多个读者共用同一槽。
+	// 仅预留索引，首个使用者通过 slotOf 建槽。子图可能长期持有某个父槽，
+	// 逐槽分配让无关业务值可以随父执行独立回收。
 	e.slots = make(map[string]*slot, len(g.keys.seen))
-	for name := range g.keys.seen {
-		e.slots[name] = newSlot()
-	}
 	return entries, nil
 }
 
@@ -377,7 +375,6 @@ func (e *Execution) start(bindOutputs func() error) error {
 		go e.runHostStreamReader(ref) // 只等待义务终结，不消费消息，也不产生节点事件。
 	}
 	for _, n := range nodes {
-		n := n
 		go e.runNode(n)
 	}
 	return nil
@@ -448,7 +445,9 @@ func (e *Execution) prepareStart(bindOutputs func() error) (nodes []*Node, hostR
 			return nil, nil, err
 		}
 	}
-	nodes = append([]*Node(nil), g.nodes...)
+	// 图已封口，节点顺序固定。每份执行只分配自己的状态。
+	nodes = g.nodes
+	e.states = make([]nodeRuntime, len(nodes))
 	hostReaders = make([]keyRef, 0, len(e.hostReaders))
 	for _, ref := range e.hostReaders {
 		hostReaders = append(hostReaders, ref)

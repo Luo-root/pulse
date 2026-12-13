@@ -4,7 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
-	"sort"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -61,8 +62,7 @@ type AttrValue interface {
 //
 // 存储是**插入序小切片**：首次写入按 attrInlineCap 预留容量，常见记录
 // （≤6 条）只需**一次分配**（此前是 map 的 hmap + bucket 两次）；读取为
-// 线性扫描——条数少时快于哈希，且天然确定性（Range / sortedKeys 不再
-// 依赖 map 的无序迭代）。顺序 = 写入顺序；同名覆盖保持原位置。
+// 线性扫描。顺序为写入顺序，同名覆盖保持原位置。
 //
 // 零值可用。写入经泛型 Set（就地），读取经泛型 Get；Range 按**插入序**
 // 遍历（强于此前的「无序遍历」，出口可据此得到稳定输出），MarshalJSON
@@ -234,33 +234,30 @@ func (a Attrs) Range(fn func(key string, val any)) {
 	}
 }
 
-// sortedKeys 返回按键排序的全部 key（MarshalJSON 的确定性输出用）。
-func (a Attrs) sortedKeys() []string {
-	keys := make([]string, 0, len(a.entries))
-	for _, e := range a.entries {
-		keys = append(keys, e.key)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // MarshalJSON 按 key 排序输出为对象（确定性）；空 Attrs 输出 {}。
 func (a Attrs) MarshalJSON() ([]byte, error) {
-	keys := a.sortedKeys()
-	buf := bytes.NewBuffer(make([]byte, 0, 16*len(keys)+2))
+	// 只排序索引，保留 Range 的插入顺序，并直接定位每个值。
+	order := make([]int, len(a.entries))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(i, j int) int {
+		return strings.Compare(a.entries[i].key, a.entries[j].key)
+	})
+	buf := bytes.NewBuffer(make([]byte, 0, 16*len(order)+2))
 	buf.WriteByte('{')
-	for i, k := range keys {
+	for i, index := range order {
+		entry := &a.entries[index]
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		kb, err := json.Marshal(k)
+		kb, err := json.Marshal(entry.key)
 		if err != nil {
 			return nil, err
 		}
 		buf.Write(kb)
 		buf.WriteByte(':')
-		x, _ := a.lookup(k)
-		vb, err := json.Marshal(x.native())
+		vb, err := json.Marshal(entry.val.native())
 		if err != nil {
 			return nil, err
 		}

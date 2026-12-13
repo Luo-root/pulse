@@ -32,12 +32,18 @@ type slot struct {
 // 安装前检查目标链，避免两个并发绑定各自通过检查后组成引用环。
 var slotBindMu sync.Mutex
 
-func newSlot() *slot {
-	return &slot{done: make(chan struct{})}
+func newSlot() *slot { return &slot{} }
+
+// 到达和绑定都是单向转换。只有曾在这里等待的读者需要通知。
+func (s *slot) signalLocked() {
+	if s.done != nil {
+		close(s.done)
+		s.done = nil
+	}
 }
 
 // view 同一眼取得实际来源、状态和值，以及等待变化的通知。查找范围有边界时在边界前停下。
-func (s *slot) view(stopAt map[*slot]struct{}) (*slot, slotState, any, <-chan struct{}) {
+func (s *slot) view(stopAt map[*slot]struct{}, wait bool) (*slot, slotState, any, <-chan struct{}) {
 	for {
 		if _, stop := stopAt[s]; stop {
 			return nil, slotPending, nil, nil
@@ -48,6 +54,10 @@ func (s *slot) view(stopAt map[*slot]struct{}) (*slot, slotState, any, <-chan st
 			s = next
 			continue
 		}
+		// 检查 pending 和登记等待者在同一把锁下，避免两者之间漏掉到达或绑定。
+		if wait && s.state == slotPending && s.done == nil {
+			s.done = make(chan struct{})
+		}
 		st, value, done := s.state, s.value, s.done
 		s.mu.Unlock()
 		return s, st, value, done
@@ -55,7 +65,7 @@ func (s *slot) view(stopAt map[*slot]struct{}) (*slot, slotState, any, <-chan st
 }
 
 func (s *slot) snapshot() (slotState, any) {
-	_, st, value, _ := s.view(nil)
+	_, st, value, _ := s.view(nil, false)
 	return st, value
 }
 
@@ -76,7 +86,7 @@ func (s *slot) bindTo(target *slot) error {
 		return fmt.Errorf("pulse: slot already arrived or bound: %w", fault.ErrConflict)
 	}
 	s.target = target
-	close(s.done)
+	s.signalLocked()
 	return nil
 }
 
@@ -134,7 +144,7 @@ func (s *slot) resolve(state slotState, value any) error {
 	}
 	if s.target == nil && s.state == slotPending {
 		s.state, s.value = state, value
-		close(s.done)
+		s.signalLocked()
 	}
 	return nil
 }
@@ -178,7 +188,7 @@ func (s *slot) waitArrival(ctx context.Context, unopened map[*slot]struct{}, bef
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		source, st, value, done := s.view(nil)
+		source, st, value, done := s.view(nil, true)
 		_, abandoned := unopened[source]
 		if st != slotPending || abandoned {
 			if err := ctx.Err(); err != nil { // 快照与入口检查之间被取消

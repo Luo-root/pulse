@@ -343,6 +343,9 @@ func TestManagedBackpressureWaitsForAck(t *testing.T) {
 			managedTestOK(t, writer.Send(1))
 			first, err := stream.Receive(readerRC)
 			managedTestOK(t, err)
+			if stream.state.changed != nil {
+				t.Fatal("直接收取已排队消息时创建了等待通知")
+			}
 			result := managedTestBlockedSend(t, writerRC, func() error { return writer.Send(2) })
 			if got := stream.Snapshot(); got.LastSequence != 1 || got.InFlight != 1 || got.AckedThrough != 0 {
 				t.Fatalf("receive released capacity: %+v", got)
@@ -360,6 +363,9 @@ func TestManagedBackpressureWaitsForAck(t *testing.T) {
 				t.Fatalf("second delivery = %+v", second)
 			}
 			managedTestOK(t, second.Ack())
+			if stream.state.changed != nil {
+				t.Fatal("唤醒受阻发送者后，无人等待的确认仍保留通知通道")
+			}
 			managedTestOK(t, writerRC.finishStreams(nil))
 			if _, err := stream.Receive(readerRC); err != io.EOF {
 				t.Fatalf("completed Receive = %v", err)

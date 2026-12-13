@@ -2,8 +2,26 @@ package observe
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
+
+func BenchmarkAttrsMarshalJSON(b *testing.B) {
+	for _, count := range []int{3, 64} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			var a Attrs
+			for i := count; i > 0; i-- {
+				Set(&a, fmt.Sprintf("attr.%d", i), int64(i))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := a.MarshalJSON(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 // 本文件是 #179（Attrs 存储切片化）的语义护栏：公开 API 与可观察行为
 // 必须与 map 存储版本一致，且新增「插入序」这一更强保证。

@@ -900,9 +900,8 @@ type Node = engine.Node
 //
 //	func (rc *RunCtx) Fork() *RunCtx
 //
-// Fork 只派生取消上下文，不复制写入目标、推进账或声明权限：
-// allowed / writes / advance 与父层共享。切面用它打断 Wait，不是独立写入事务——
-// 想开一条独立的事务边界是 `Retry` 的事（它换的是 `writes` 这条链）。
+// Fork 派生可单独取消的上下文，与父层共享节点权限、当前写入目标和推进记录。
+// 切面可取消派生上下文来打断等待。需要隔离每次尝试的写入时使用 Retry。
 //
 //	func (rc *RunCtx) NodeID() string
 //

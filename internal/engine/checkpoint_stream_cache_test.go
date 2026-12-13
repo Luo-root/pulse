@@ -35,7 +35,7 @@ func TestCheckpointInitializationAttemptWithdrawalAndReplacement(t *testing.T) {
 		Key: checkpointKey(key.asRef()), Group: "default", Capacity: 1,
 		Source: CheckpointStreamSource{ID: "finite"},
 	}
-	stream := checkpointManagedStream[int](request.Capacity)
+	stream := newManagedStream[int](request.Capacity)
 	stream.checkpoint = &checkpointStream{exec: root, request: &request}
 	checkpoint := stream.checkpoint
 

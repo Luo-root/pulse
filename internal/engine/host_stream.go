@@ -46,14 +46,12 @@ func (s Stream[T]) pulseWaitReadCompletion(ctx context.Context, reader managedRe
 		state.mu.Lock()
 		err := state.err
 		complete := state.stopped || (state.finished && len(state.pending) == 0)
-		changed := state.changed
-		state.mu.Unlock()
-		if err != nil {
+		if err != nil || complete {
+			state.mu.Unlock()
 			return err
 		}
-		if complete {
-			return nil
-		}
+		changed := state.watchLocked()
+		state.mu.Unlock()
 		select {
 		case <-changed:
 		case <-ctx.Done():
@@ -197,11 +195,10 @@ func (s *StreamSubscription[T]) readContext(ctx context.Context) (*RunCtx, func(
 	})
 	ref := s.key.asRef()
 	rc := &RunCtx{
-		exec:    e,
-		host:    true,
-		node:    &Node{id: "<host>", requires: []keyRef{ref}},
-		ctx:     ctx,
-		allowed: map[string]keyRef{ref.name: ref},
+		exec: e,
+		host: true,
+		node: &Node{id: "<host>", requires: []keyRef{ref}},
+		ctx:  ctx,
 	}
 	return rc, func() { stop(); cancel() }, nil
 }
