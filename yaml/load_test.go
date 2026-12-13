@@ -124,6 +124,17 @@ graphs:
 nodes: [{id: sub, graph: child, out: {value: value}}]
 outputs: `
 	allowed := []flow.Port{pulse.NewPort(value), pulse.NewPort(stream), pulse.NewPort(native)}
+	for i, outputs := range []string{"[null]", "[{name: value, type: int}, null]"} {
+		doc := []byte(prefix + outputs)
+		opts := pulseyaml.LoadOptions{GraphID: "check", AllowedOutputs: allowed}
+		_, previewErr := pulseyaml.Analyze(doc, opts)
+		_, _, loadErr := pulseyaml.Load(doc, reg, opts)
+		for _, err := range []error{previewErr, loadErr} {
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("outputs[%d]", i)) {
+				t.Fatalf("空出口应指向原下标 %d，实际为 %v", i, err)
+			}
+		}
+	}
 	for _, tc := range []struct {
 		name    string
 		outputs string

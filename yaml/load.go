@@ -250,7 +250,7 @@ func (*configInteger) UnmarshalYAML(n *goyaml.Node) error {
 
 // decodeDocument 是 Load / Analyze 共用的解码与文档级检查，顺序与 Load 一致。
 func decodeDocument(data []byte, opts LoadOptions) (Document, error) {
-	// 先只对配置里的整数位置做标量检查；别名与 merge 仍由同一个 YAML 解码器处理。
+	// 先检查整数标量和根出口的空项；别名与 merge 仍由同一个 YAML 解码器处理。
 	// 不遍历 seeds.from.value，那里即使有同名字段，也仍是任意业务数据。
 	type integerNode struct {
 		Retry *struct {
@@ -260,14 +260,21 @@ func decodeDocument(data []byte, opts LoadOptions) (Document, error) {
 	type integerGraph struct {
 		Nodes []integerNode `yaml:"nodes"`
 	}
-	var integers struct {
+	var preflight struct {
 		Version configInteger           `yaml:"version"`
 		Graphs  map[string]integerGraph `yaml:"graphs"`
 		Nodes   []integerNode           `yaml:"nodes"`
+		Outputs []*struct{}             `yaml:"outputs"`
 	}
 	decoder := goyaml.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&integers); err != nil && err != io.EOF {
+	if err := decoder.Decode(&preflight); err != nil && err != io.EOF {
 		return Document{}, fmt.Errorf("pulse/yaml: decode: %w", err)
+	}
+	// 直接解码到 []KeySpec 时 yaml.v3 会丢掉 null，使后续项的下标错位。
+	for i, output := range preflight.Outputs {
+		if output == nil {
+			return Document{}, fmt.Errorf("pulse/yaml: outputs[%d]: expected a key specification, got null", i)
+		}
 	}
 
 	var doc Document
