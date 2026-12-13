@@ -166,10 +166,12 @@ func (rc *RunCtx) streamReadErr() error {
 	if !rc.host {
 		return rc.exec.contextErr(rc.ctx)
 	}
+	// 宿主采样也可能取消单次调用。最后复核本次等待，优先返回它的错误。
+	execErr := rc.exec.hostStreamErr()
 	if err := rc.ctx.Err(); err != nil {
 		return err
 	}
-	return rc.exec.hostStreamErr()
+	return execErr
 }
 
 func (e *Execution) hostStreamErr() error {

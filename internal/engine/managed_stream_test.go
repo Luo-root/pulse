@@ -759,6 +759,39 @@ func TestManagedHostReadDuringDelayedCancellation(t *testing.T) {
 	}
 }
 
+func TestManagedHostCallCanceledDuringSample(t *testing.T) {
+	for _, operation := range []string{"Receive", "Stop"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx, e, sub := managedTestHostSubscription(t, func(_ *RunCtx, w *StreamWriter[int]) error {
+				return w.Send(7)
+			})
+			v, err := e.slotOf(sub.key.asRef()).wait(ctx)
+			managedTestOK(t, err)
+			stream := v.(Stream[int])
+			waitCheckpointSignal(t, ctx, stream.Done())
+			call, cancel := context.WithCancel(ctx)
+			defer cancel()
+			rc, release, err := sub.readContext(call)
+			managedTestOK(t, err)
+			defer release()
+			// 生产已经结束，只在本次操作即将接纳时取消它。执行本身保持健康。
+			e.hostCtx = &hostWithErrHook{Context: ctx, onErr: cancel}
+			if operation == "Receive" {
+				_, err = stream.Receive(rc)
+			} else {
+				err = stream.Stop(rc)
+			}
+			if !errors.Is(err, context.Canceled) || len(stream.state.queue) != 1 || stream.Snapshot().Stopped {
+				t.Fatalf("%s=%v, stream=%+v", operation, err, stream.Snapshot())
+			}
+			delivery, err := sub.Receive(ctx)
+			managedTestOK(t, err)
+			managedTestOK(t, delivery.Ack())
+			managedTestOK(t, e.Wait())
+		})
+	}
+}
+
 func TestManagedHostPreCanceledCallKeepsHealthyTail(t *testing.T) {
 	sent := make(chan struct{})
 	ctx, e, sub := managedTestHostSubscription(t, func(_ *RunCtx, writer *StreamWriter[int]) error {
