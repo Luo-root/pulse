@@ -33,8 +33,9 @@ type Execution struct {
 	graph *Graph
 	site  Site
 
-	ctx    context.Context
-	cancel context.CancelFunc // 业务 fail-fast，只取消业务等待。
+	ctx     context.Context
+	hostCtx context.Context    // 原始宿主域。宿主 Done 可能先于整棵派生树收到取消。
+	cancel  context.CancelFunc // 业务 fail-fast，只取消业务等待。
 	// controlCancel 与宿主、父节点显式控制共用可靠取消链；内部业务失败不触发它。
 	controlCtx    context.Context
 	controlCancel context.CancelFunc
@@ -137,12 +138,14 @@ func (g *Graph) newExecution(ctx, control context.Context, mount string, parent 
 		graph:         g,
 		site:          Site{Graph: g.id, Execution: nextExecID(g.id, parent, mount)},
 		ctx:           c,
+		hostCtx:       ctx,
 		cancel:        cancel,
 		controlCtx:    controlCtx,
 		controlCancel: controlCancel,
 		mounted:       parent != nil,
 	}
 	if parent != nil {
+		e.hostCtx = parent.hostCtx
 		e.site.Path = joinPath(parent.site.Path, mount)
 		e.observer = parent.observer
 		e.lim = parent.lim
@@ -515,6 +518,11 @@ func (e *Execution) Wait() error {
 		e.cancelOrphanedStreamOpens()
 	}
 	e.streamWork.Wait()
+	// 空图或节点退出后才发生的取消也需要锁存。宿主上下文的方法必须在锁外调用。
+	var hostErr error
+	if e.ctx.Err() == nil && e.hostCtx != nil {
+		hostErr = cancellationResult(e.hostCtx, nil)
+	}
 	e.mu.Lock()
 	if !e.done {
 		// 可靠工作已会合；树级可靠首错优先于先到的业务失败或取消，直接采用
@@ -523,18 +531,14 @@ func (e *Execution) Wait() error {
 		if failure := e.checkpointErr(); failure != nil {
 			e.err, e.errReason = failure, NodeFailed
 		} else if e.err == nil {
-			// 没有节点捕获的真实取消也属于本轮结果；先锁存，再标记结束。
-			e.err = e.ctx.Err()
+			// 宿主采样期间仍可能调用 Cancel。锁存前复核引擎自己的上下文。
+			e.err = cancellationResult(e.ctx, nil)
+			if e.err == nil {
+				e.err = hostErr
+			}
 			e.errReason = NodeCompleted
 			if e.err != nil {
 				e.errReason = NodeCanceled
-			}
-		}
-		if e.errReason == NodeCanceled {
-			if status := e.ctx.Err(); status != nil {
-				if cause := context.Cause(e.ctx); cause != nil && cause != status {
-					e.err = &executionCancelCause{result: e.err, status: status, cause: cause}
-				}
 			}
 		}
 		e.done = true

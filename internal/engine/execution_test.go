@@ -1018,6 +1018,133 @@ func TestHostCancellationPreservesMixedBusinessFailure(t *testing.T) {
 	}
 }
 
+// 宿主 Done 已关闭，但向派生执行传播取消的回调仍由测试持有。
+type delayedHostContext struct {
+	context.Context
+	done    chan struct{}
+	release chan struct{}
+}
+
+// 独立 Done 让标准库经 AfterFunc 通知派生域，Value 仍透传宿主的取消原因。
+func (c delayedHostContext) Done() <-chan struct{} { return c.done }
+
+func (c delayedHostContext) AfterFunc(f func()) func() bool {
+	return context.AfterFunc(c.Context, func() {
+		<-c.release
+		f()
+	})
+}
+
+type hostWithErrHook struct {
+	context.Context
+	onErr func()
+}
+
+func (h *hostWithErrHook) Err() error {
+	if h.onErr != nil {
+		h.onErr()
+	}
+	return h.Context.Err()
+}
+
+func TestWaitCancelDuringHostSample(t *testing.T) {
+	host := &hostWithErrHook{Context: t.Context()}
+	g := mustNew(t, host, "cancel-before-latch")
+	e, err := g.NewExecution(host, Inputs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var before error
+	host.onErr = sync.OnceFunc(func() {
+		e.Cancel()
+		before = e.Err()
+	})
+	result := e.Wait()
+	if !errors.Is(before, context.Canceled) || !errors.Is(result, context.Canceled) ||
+		e.Wait() != result || e.Err() != result || e.Snapshot().Graph.Status != GraphStatusCanceled {
+		t.Fatalf("锁存前 Err=%v，Wait=%v，锁存后 Err=%v", before, result, e.Err())
+	}
+}
+
+func TestHostCancellationBeforeExecutionNotification(t *testing.T) {
+	for _, mode := range []string{"empty", "ordinary", "retry", "checkpoint", "mixed"} {
+		t.Run(mode, func(t *testing.T) {
+			cause := errors.New("宿主停机")
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			host := delayedHostContext{Context: ctx, done: make(chan struct{}), release: make(chan struct{})}
+			defer close(host.release)
+			stop := sync.OnceFunc(func() {
+				cancel(cause)
+				close(host.done)
+			})
+			g := mustNew(t, host, "host-notification")
+			result := errors.Join(context.Canceled, context.DeadlineExceeded)
+			want := NodeCanceled
+			if mode == "mixed" {
+				result = errors.Join(context.Canceled, errors.New("业务失败"))
+				want = NodeFailed
+			}
+			var aspects []Aspect
+			if mode == "retry" || mode == "checkpoint" {
+				aspects = append(aspects, Retry(2, 0))
+			}
+			calls := 0
+			if mode != "empty" {
+				mustAdd(t, g, NewNode("work", "", nil, nil, func(*RunCtx) error {
+					calls++
+					stop()
+					return result
+				}, aspects...))
+			}
+			var node, graph, attempt NodeFinishReason
+			var finished error
+			opts := []ExecOption{WithExecObserver(ObserverFunc{
+				Aspect: func(event AspectEvent) {
+					if event.Phase == AspectAttemptFinished {
+						attempt = event.Reason
+					}
+				},
+				Finished:      func(_ Site, _ string, reason NodeFinishReason, _ error) { node = reason },
+				GraphFinished: func(_ Site, reason NodeFinishReason, err error) { graph, finished = reason, err },
+			})}
+			probe := new(checkpointProbe)
+			if mode == "checkpoint" {
+				opts = append(opts, WithExecCheckpoint("root", probe.hooks()))
+			}
+			e, err := g.NewExecution(host, Inputs{}, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "empty" {
+				stop()
+				result = context.Canceled
+			}
+			err = e.Wait()
+			if mode != "empty" && (calls != 1 || node != want) {
+				t.Errorf("节点 %s，调用 %d 次", node, calls)
+			}
+			if len(aspects) != 0 && attempt != want {
+				t.Errorf("重试尝试状态 %s，期望 %s", attempt, want)
+			}
+			if graph != want || e.Snapshot().Graph.Status != GraphStatus(want) || len(probe.failures) != 0 {
+				t.Fatalf("结果 %v，节点 %s，图 %s，调用 %d，确认失败 %v", err, node, graph, calls, probe.failures)
+			}
+			for _, got := range []error{err, e.Wait(), e.Err(), e.Snapshot().Graph.Err, finished} {
+				if !errors.Is(got, result) || errors.Is(got, cause) != (want == NodeCanceled) {
+					t.Fatalf("终态错误 %v，原始结果 %v，预期状态 %s", got, result, want)
+				}
+			}
+		})
+	}
+}
+
 func TestEmptyGraphStartWait(t *testing.T) {
 	g := mustNew(t, context.Background(), "test")
 	if err := startOn(g); err != nil {

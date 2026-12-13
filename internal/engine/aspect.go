@@ -244,7 +244,7 @@ func (p RetryPolicy) Aspect() Aspect {
 
 				// 成功或正常 skip 提交前，检查 Retry 本层的取消状态。
 				if err == nil || isSkipped(err) {
-					if ctxErr := rc.ctx.Err(); ctxErr != nil {
+					if ctxErr := rc.exec.contextErr(rc.ctx); ctxErr != nil {
 						err = &executionCancellation{cause: ctxErr}
 					} else if cerr := ws.commit(rc.exec); cerr != nil {
 						err = cerr
@@ -252,7 +252,7 @@ func (p RetryPolicy) Aspect() Aspect {
 					return o.attempt(AspectAttemptFinished, a, "", err, start)
 				}
 				err = o.attempt(AspectAttemptFinished, a, "", err, start)
-				if isCheckpointFailure(err) || rc.ctx.Err() != nil {
+				if isCheckpointFailure(err) || rc.exec.contextErr(rc.ctx) != nil {
 					return err
 				}
 				delay, stop := p.next(i, err)
@@ -263,7 +263,7 @@ func (p RetryPolicy) Aspect() Aspect {
 					return werr
 				}
 				// 退避计时结束后，观察回调仍可能在返回前取消本层。
-				if ctxErr := rc.ctx.Err(); ctxErr != nil {
+				if ctxErr := rc.exec.contextErr(rc.ctx); ctxErr != nil {
 					return ctxErr
 				}
 			}

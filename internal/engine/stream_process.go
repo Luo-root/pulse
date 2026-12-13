@@ -119,7 +119,7 @@ func HandleMessage[T any](rc *RunCtx, delivery Delivery[T], fn func(*RunCtx, T) 
 		inputID = delivery.ack.checkpointAcknowledgement()
 	}
 	for attempt := 0; attempt < cfg.retry.Attempts; attempt++ {
-		if err = rc.Context().Err(); err != nil {
+		if err = rc.exec.contextErr(rc.Context()); err != nil {
 			return err
 		}
 		if !delivery.active() {
@@ -159,10 +159,8 @@ func HandleMessage[T any](rc *RunCtx, delivery Delivery[T], fn func(*RunCtx, T) 
 		if frame.err == nil && (err == nil || isSkipped(err)) {
 			return frame.commit(rc, delivery.ack)
 		}
-		if canceled := rc.exec.Context().Err(); canceled != nil {
-			return canceled // 宿主中断保留持久 active 尝试，不消耗下一次预算。
-		}
-		if isCheckpointFailure(err) {
+		// 宿主中断保留持久 active 尝试。回调的原始错误可能还包含独立业务失败。
+		if isCheckpointFailure(err) || rc.exec.contextErr(rc.exec.ctx) != nil {
 			return err
 		}
 		if failure := rc.failCheckpointMessage(checkpoint); failure != nil {
@@ -170,7 +168,7 @@ func HandleMessage[T any](rc *RunCtx, delivery Delivery[T], fn func(*RunCtx, T) 
 		}
 		// 同步失败确认期间也可能发生宿主中断；确认已完成的消息失败
 		// 不撤销，但完整节点仍保留 active，不消耗它的失败预算。
-		if canceled := rc.exec.Context().Err(); canceled != nil {
+		if canceled := rc.exec.contextErr(rc.exec.ctx); canceled != nil {
 			return canceled
 		}
 		if rc.Context().Err() != nil {
@@ -404,7 +402,7 @@ func (m *messageAttempt) commit(rc *RunCtx, input messageConfirmation) error {
 	}
 	locks = locks.ordered()
 	for {
-		if err := rc.Context().Err(); err != nil {
+		if err := rc.exec.contextErr(rc.Context()); err != nil {
 			return err
 		}
 		for _, batch := range m.batches {
@@ -458,7 +456,7 @@ func (m *messageAttempt) commitWithOperations(rc *RunCtx, input messageConfirmat
 		return changed, err
 	}
 	// 持门但不持状态锁：同步确认期间 Nack / Stop / 可靠追加不能插入。
-	if err := rc.Context().Err(); err != nil {
+	if err := rc.exec.contextErr(rc.Context()); err != nil {
 		return nil, err
 	}
 	if err := m.checkpointCommit(rc, acknowledgement, appends); err != nil {

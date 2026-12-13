@@ -20,9 +20,18 @@ func (e *Execution) failResult(err error) (error, NodeFinishReason) {
 	if reason == NodeCompleted || reason == NodeSkipped {
 		return err, reason
 	}
+	result := err
+	if reason == NodeCanceled {
+		// fail-fast 可能早于宿主取消传播到 e.ctx。先保存图的取消原因，节点仍返回原错。
+		ctx := e.ctx
+		if ctx.Err() == nil && e.hostCtx != nil {
+			ctx = e.hostCtx
+		}
+		result = cancellationResult(ctx, err)
+	}
 	e.mu.Lock()
 	if e.err == nil {
-		e.err, e.errReason = err, reason
+		e.err, e.errReason = result, reason
 		e.cancel()
 	}
 	e.mu.Unlock()
@@ -42,6 +51,29 @@ func (e *Execution) classifyResult(err error) (error, NodeFinishReason) {
 	return err, reason
 }
 
+// 宿主可能已经唤醒业务函数，而派生的执行和节点取消通知仍在路上。
+func (e *Execution) contextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil || e.hostCtx == nil {
+		return err
+	}
+	return e.hostCtx.Err()
+}
+
+// cancellationResult 为图级取消补充原因，保留节点错误和标准取消判据。
+func cancellationResult(ctx context.Context, result error) error {
+	status := ctx.Err()
+	if status == nil {
+		return result
+	}
+	if result == nil {
+		result = status
+	}
+	if cause := context.Cause(ctx); cause != nil && cause != status {
+		return &executionCancelCause{result: result, status: status, cause: cause}
+	}
+	return result
+}
+
 // classifyFailure 在向流读取者或可靠钩子传播前锁存归因。不能等 fail 自行
 // cancel 后才判断，也不能先发布未经包装的上下文取消原因，让下游先取消整张图。
 func (e *Execution) classifyFailure(err error) error {
@@ -50,6 +82,9 @@ func (e *Execution) classifyFailure(err error) error {
 	}
 	return inspectNodeError(func() error {
 		if !isCheckpointFailure(err) && isCanceled(err) && !isExecutionCancellation(err) && e.ctx.Err() == nil {
+			if e.hostCtx != nil && e.hostCtx.Err() != nil {
+				return &executionCancellation{cause: err}
+			}
 			return &executionFailure{cause: err}
 		}
 		return err

@@ -94,6 +94,8 @@ To clean up a local operation, derive a context with `rc.Fork()` and call `Cance
 
 Do not infer host interruption from a context sentinel or `canceled` status alone. Check the host context and the installed deadlines as well. `Timeout(0)` creates an already-expired deadline; it does not disable the timeout. Omit the aspect when no limit is needed.
 
+Host cancellation can wake a business function before it reaches the node context. During that interval, Pulse classifies a pure cancellation result as `canceled`, stops retrying, and leaves unconfirmed checkpoint attempts active. The error returned by `Wait()` preserves the host's custom cancellation cause. A result that also contains a business failure is `failed`. When both the host and execution are healthy, a separate RPC timeout is a business failure eligible for retry.
+
 Ordinary outputs already published are not withdrawn by Timeout. Use Retry staging to isolate failed attempts, or checkpoint mode to publish only after complete-chain confirmation.
 
 ## Cancel one execution
