@@ -31,7 +31,7 @@ func (w *StreamWriter[T]) sendCheckpointValue(value T, cursor any) error {
 			return w.recordFailure(err)
 		}
 		if changed != nil {
-			if err := waitMessageCapacity(w.rc, changed); err != nil {
+			if err := waitMessageCapacity(w.rc, changed, s.sourceKey); err != nil {
 				return w.recordFailure(err)
 			}
 			continue
@@ -51,7 +51,7 @@ func (w *StreamWriter[T]) sendCheckpointValue(value T, cursor any) error {
 			if err != nil {
 				return w.recordFailure(err)
 			}
-			if err := waitMessageCapacity(w.rc, changed); err != nil {
+			if err := waitMessageCapacity(w.rc, changed, s.sourceKey); err != nil {
 				return w.recordFailure(err)
 			}
 			continue
@@ -60,7 +60,7 @@ func (w *StreamWriter[T]) sendCheckpointValue(value T, cursor any) error {
 		append := CheckpointStreamAppend{Site: w.rc.exec.site, Attempt: checkpoint.descriptor.Attempt,
 			Stream: checkpoint.descriptor.ID, Message: CheckpointStreamMessage{Sequence: sequence, Value: value}, Cursor: cursor}
 		s.mu.Unlock()
-		if err := w.rc.exec.callCheckpoint(w.rc.ctx, w.rc.controlCtx, "append stream", func(ctx context.Context) error {
+		if err := w.rc.exec.callCheckpoint(w.rc.ctx, w.rc.controlCtx, w.rc.NodeID(), "append stream", func(ctx context.Context) error {
 			return w.rc.exec.checkpoint.hooks.StreamHooks.Append(ctx, append)
 		}); err != nil {
 			s.operation.unlock()

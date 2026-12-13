@@ -2,6 +2,8 @@ package engine
 
 import (
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/Luo-root/pulse/fault"
 )
@@ -66,8 +68,8 @@ type KeyState struct {
 
 // NodeState 是某个节点在本次执行中的读数；不包含业务值。
 //
-// waiting 的节点若还有 pending 输入，在等输入；输入全到达（或没有输入），则是在等
-// 进入 Run 的机会。切面可以扩展等待，不能据此保证它正阻塞在限额上。
+// 状态描述生命周期。开启 WithExecWaitTracking 后，Snapshot.Waits 另列等待事实，
+// 例如 running 节点也可能在等受管流容量。
 // Child 是挂载点最后一次创建的子 Execution 的活句柄：失败尝试也保留，尚未建出则为 nil。
 // 它不是递归拷贝，进一步查看时调 Child.Snapshot；这会取得另一个时刻的读数。
 type NodeState struct {
@@ -91,6 +93,52 @@ type NodeState struct {
 type Snapshot struct {
 	Graph GraphState
 	Nodes []NodeState
+	// Waits 按开始时间列出本层仍在进行的等待。未开启跟踪或没有等待时为空。
+	Waits []WaitState
+}
+
+// WaitReason 标识引擎正在等待的条件。用户函数内部的任意阻塞由业务自行观测。
+type WaitReason string
+
+const (
+	WaitInput          WaitReason = "input"
+	WaitQuota          WaitReason = "quota"
+	WaitStreamCapacity WaitReason = "stream_capacity"
+	WaitStreamMessage  WaitReason = "stream_message"
+	WaitRetry          WaitReason = "retry"
+	WaitCheckpoint     WaitReason = "checkpoint"
+)
+
+// WaitState 描述本次执行的一个等待区间，挂载位置取所在快照的 Graph.Path。
+// NodeID 为空表示执行级操作。Target 为输入键、流来源键、退避对象（node/message）
+// 或正在调用的检查点操作名。额度等待没有键。Since 是进入该等待的时间。
+type WaitState struct {
+	NodeID string
+	Reason WaitReason
+	Target string
+	Since  time.Time
+}
+
+func (rc *RunCtx) beginWait(reason WaitReason, target string) func() {
+	if rc == nil || rc.host || rc.exec == nil || rc.exec.waits == nil {
+		return func() {}
+	}
+	return rc.exec.beginWait(rc.NodeID(), reason, target)
+}
+
+func (e *Execution) beginWait(node string, reason WaitReason, target string) func() {
+	if e.waits == nil {
+		return func() {}
+	}
+	w := &WaitState{NodeID: node, Reason: reason, Target: target, Since: time.Now()}
+	e.mu.Lock()
+	e.waits[w] = struct{}{}
+	e.mu.Unlock()
+	return func() {
+		e.mu.Lock()
+		delete(e.waits, w)
+		e.mu.Unlock()
+	}
 }
 
 // nodeRuntime 只属于一份 Execution，由 e.mu 保护；定义 Node 上没有运行状态。
@@ -150,6 +198,12 @@ func (e *Execution) Snapshot() *Snapshot {
 		out.Graph.Status = GraphStatusRunning
 	}
 	done, reason := e.done, e.errReason
+	if !done && len(e.waits) > 0 {
+		out.Waits = make([]WaitState, 0, len(e.waits))
+		for w := range e.waits {
+			out.Waits = append(out.Waits, *w)
+		}
+	}
 	for i := range out.Nodes {
 		var state nodeRuntime
 		if e.started {
@@ -163,6 +217,7 @@ func (e *Execution) Snapshot() *Snapshot {
 		out.Nodes[i].Err = state.err
 	}
 	e.mu.Unlock()
+	slices.SortFunc(out.Waits, func(a, b WaitState) int { return a.Since.Compare(b.Since) })
 	// 使用与首错一起确定的归因；只读视图不重新调用用户错误方法。
 	if done {
 		out.Graph.Status = GraphStatus(reason)

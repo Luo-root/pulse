@@ -94,6 +94,10 @@ func run(ctx context.Context) error {
 | 受管流检查点 | `CheckpointStreamHooks` 提供受管流的持久化边界。 [协议与记录](../internal/engine/checkpoint_stream.go) · [共享 Open 与端点恢复](../internal/engine/checkpoint_stream_open.go) · [发送、确认与收尾](../internal/engine/checkpoint_stream_io.go) · [消息尝试与提交](../internal/engine/checkpoint_message.go) |
 | 事件与查询 | `Observer` 接收生命周期事件，`AspectObserver` 接收切面事件。`Graph.Topology` 提供静态图，`Topology.Mermaid` 可将其渲染为 Mermaid。`Execution.Snapshot` 读取进度，`ReadOutput` 读取声明出口。 [事件](../internal/engine/observer.go) · [拓扑](../internal/engine/topology.go) · [渲染](../internal/engine/mermaid.go) · [快照与输出](../internal/engine/snapshot.go) |
 
+## 定位执行等待
+
+创建执行时传入 `flow.WithExecWaitTracking()`，从 `exec.Snapshot().Waits` 查看当前等待。每项包含 `NodeID`、`Reason`、`Target` 和 `Since`。例如 `running` 节点的 `stream_capacity` 表示正等待发送容量。子执行继承设置，通过 `Child.Snapshot()` 查看相应挂载位置。默认关闭跟踪。[等待原因与边界](../site/guide/observability.md)
+
 ## 动态装配与类型身份
 
 `KeyRef` 是键引用的公开别名，引用内容由引擎维护。用 `Requires` 和 `Provides` 从类型化键生成依赖列表，或用 `Registry.ResolveKey` 和 `Registry.KeyRefs` 解析动态声明。有效的引用可传给 `PortRef`、`InRef` 和 `OutRef`。零值引用不能声明端口。

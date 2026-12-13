@@ -12,11 +12,11 @@ import (
 	"time"
 )
 
-func snapshotExec(t *testing.T, g *Graph, in Inputs) *Execution {
+func snapshotExec(t *testing.T, g *Graph, in Inputs, opts ...ExecOption) *Execution {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	t.Cleanup(cancel)
-	e, err := g.NewExecution(ctx, in)
+	e, err := g.NewExecution(ctx, in, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,6 +171,23 @@ func TestSnapshotLateDefinitionAndReadOnlySlots(t *testing.T) {
 	}
 }
 
+func snapshotWait(t *testing.T, e *Execution, id string, reason WaitReason, target string) *Snapshot {
+	t.Helper()
+	for {
+		s := e.Snapshot()
+		for _, w := range s.Waits {
+			if w.NodeID == id && w.Reason == reason && w.Target == target && !w.Since.IsZero() {
+				return s
+			}
+		}
+		select {
+		case <-e.Context().Done():
+			t.Fatalf("未观测到 %q 等待 %s %q，最后快照 %+v", id, reason, target, s)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 func TestSnapshotWaitingInputsAndQuota(t *testing.T) {
 	permit, result := NewKey[int]("snap.permit"), NewKey[int]("snap.result")
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -199,14 +216,22 @@ func TestSnapshotWaitingInputsAndQuota(t *testing.T) {
 	}))
 	mustAdd(t, g, NewNode("queued", "", Requires(permit), nil, nil))
 	mustAdd(t, g, NewNode("needs-input", "", Requires(result), nil, nil))
-	e := snapshotExec(t, g, Inputs{})
+	e := snapshotExec(t, g, Inputs{}, WithExecWaitTracking())
 	if err := e.Start(); err != nil {
 		t.Fatal(err)
 	}
 	snapshotSignal(t, entered)
 	snapshotSignal(t, queued)
 	snapshotSignal(t, needsInput)
-	s := e.Snapshot()
+	snapshotWait(t, e, "queued", WaitQuota, "")
+	s := snapshotWait(t, e, "needs-input", WaitInput, "snap.result")
+	if len(s.Waits) != 2 {
+		t.Fatalf("业务内部的阻塞不应产生等待记录 %+v", s.Waits)
+	}
+	s.Waits[0].Target = "mutated"
+	if e.Snapshot().Waits[0].Target == "mutated" {
+		t.Fatal("更改快照污染了执行")
+	}
 	a, b := snapshotNode(t, s, "queued"), snapshotNode(t, s, "needs-input")
 	if a.Status != NodeStatusWaiting || a.Inputs[0].State != SlotStateReady || b.Status != NodeStatusWaiting || b.Inputs[0].State != SlotStatePending {
 		t.Fatalf("两种等待分不开: queued=%+v, input=%+v", a, b)
@@ -214,6 +239,77 @@ func TestSnapshotWaitingInputsAndQuota(t *testing.T) {
 	close(release)
 	if err := e.Wait(); err != nil {
 		t.Fatal(err)
+	}
+	if len(e.Snapshot().Waits) != 0 || len(e.waits) != 0 || len(s.Waits) != 2 {
+		t.Fatal("等待解除后只应在历史快照中可见")
+	}
+}
+
+func TestSnapshotManagedWaits(t *testing.T) {
+	key := NewKey[Stream[int]]("events")
+	release := make(chan struct{})
+	g := mustNew(t, context.Background(), "stream-waits")
+	managedTestOK(t, ProduceStream(g, "writer", "", key, func(rc *RunCtx, w *StreamWriter[int]) error {
+		select {
+		case <-rc.Context().Done():
+			return rc.Context().Err()
+		case <-release:
+		}
+		if err := w.Send(1); err != nil {
+			return err
+		}
+		return w.Send(2)
+	}, WithBuffer(1)))
+	managedTestOK(t, ConsumeStream(g, "reader", "", key, func(*RunCtx, int) error {
+		return errors.New("稍后重试")
+	}, WithMessageHandling(WithMessageRetry(2, time.Hour))))
+	e := snapshotExec(t, g, Inputs{}, WithExecWaitTracking())
+	managedTestOK(t, e.Start())
+	snapshotWait(t, e, "reader", WaitStreamMessage, "events")
+	close(release)
+	snapshotWait(t, e, "reader", WaitRetry, "message")
+	s := snapshotWait(t, e, "writer", WaitStreamCapacity, "events")
+	if len(s.Waits) != 2 || snapshotNode(t, s, "writer").Status != NodeStatusRunning {
+		t.Fatalf("流背压不改变节点运行状态 %+v", s)
+	}
+	e.Cancel()
+	if err := e.Wait(); !errors.Is(err, context.Canceled) || len(e.waits) != 0 {
+		t.Fatalf("取消后仍有等待或错误归因不符 %v %+v", err, e.waits)
+	}
+}
+
+func TestSnapshotRetryAndCheckpointWait(t *testing.T) {
+	g := mustNew(t, context.Background(), "backoff")
+	mustAdd(t, g, NewNode("retry", "", nil, nil, func(*RunCtx) error {
+		return errors.New("暂时失败")
+	}, Retry(2, time.Hour)))
+	e := snapshotExec(t, g, Inputs{}, WithExecWaitTracking())
+	managedTestOK(t, e.Start())
+	snapshotWait(t, e, "retry", WaitRetry, "node")
+	e.Cancel()
+	if err := e.Wait(); !errors.Is(err, context.Canceled) || len(e.waits) != 0 {
+		t.Fatalf("退避取消后仍有等待或错误归因不符 %v %+v", err, e.waits)
+	}
+
+	g = mustNew(t, context.Background(), "checkpoint-waits")
+	mustAdd(t, g, NewNode("write", "", nil, nil, func(*RunCtx) error { return nil }))
+	hooks := new(checkpointProbe).hooks()
+	release := make(chan struct{})
+	hooks.Commit = func(ctx context.Context, _ CheckpointCommit) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	e = snapshotExec(t, g, Inputs{}, WithExecWaitTracking(), WithExecCheckpoint("test", hooks))
+	managedTestOK(t, e.Start())
+	snapshotWait(t, e, "write", WaitCheckpoint, "commit")
+	close(release)
+	managedTestOK(t, e.Wait())
+	if len(e.waits) != 0 {
+		t.Fatalf("确认后仍有等待 %+v", e.waits)
 	}
 }
 
@@ -568,11 +664,12 @@ func TestSnapshotParentAndChildConcurrentReaders(t *testing.T) {
 	if err := leaf.DeclareOutput(NewPort(output)); err != nil {
 		t.Fatal(err)
 	}
+	mustAdd(t, leaf, NewNode("reader", "", Requires(output), nil, nil))
 	root := mustNew(t, context.Background(), "snap.concurrent-parent")
 	if err := Sub(root, "step", "", []SubBind{Out(output, parentOutput)}, leaf); err != nil {
 		t.Fatal(err)
 	}
-	e := snapshotExec(t, root, Inputs{})
+	e := snapshotExec(t, root, Inputs{}, WithExecWaitTracking())
 	if err := e.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -580,6 +677,10 @@ func TestSnapshotParentAndChildConcurrentReaders(t *testing.T) {
 	child := e.Snapshot().Nodes[0].Child
 	if child == nil {
 		t.Fatal("运行中应能取得子执行")
+	}
+	waiting := snapshotWait(t, child, "reader", WaitInput, "snap.concurrent-child-out")
+	if waiting.Graph.Path != "step" || len(e.Snapshot().Waits) != 0 {
+		t.Fatalf("子执行等待归属错误 %+v", waiting)
 	}
 	var readers sync.WaitGroup
 	for i := 0; i < 6; i++ {
@@ -628,6 +729,27 @@ func TestSnapshotDefinitionReadsDuringAssembly(t *testing.T) {
 	readers.Wait()
 	if len(e.Snapshot().Nodes) != 100 {
 		t.Fatal("装配后的快照漏节点")
+	}
+}
+
+func BenchmarkWaitTracking(b *testing.B) {
+	g, in, _ := benchmarkDefinitionChain(b, 1000)
+	if err := g.Validate().Err(); err != nil {
+		b.Fatal(err)
+	}
+	for _, enabled := range []bool{false, true} {
+		b.Run(fmt.Sprintf("enabled=%t", enabled), func(b *testing.B) {
+			var opts []ExecOption
+			if enabled {
+				opts = append(opts, WithExecWaitTracking())
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := g.Run(b.Context(), in, opts...); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

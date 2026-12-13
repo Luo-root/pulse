@@ -275,7 +275,7 @@ func TestCheckpointNotStartedCancellationIsNarrow(t *testing.T) {
 			case "latched":
 				_ = e.stopCheckpoint("save", errors.New("uncertain save"))
 			}
-			err = e.callCheckpoint(e.ctx, e.controlCtx, "open attempt", func(context.Context) error {
+			err = e.callCheckpoint(e.ctx, e.controlCtx, "", "open attempt", func(context.Context) error {
 				if strings.HasSuffix(shape, "control-only") {
 					e.controlCancel() // 确定性停在父取消先传播到控制链、业务链尚健康的窗口。
 					if e.ctx.Err() != nil {
@@ -510,7 +510,7 @@ func TestCheckpointReliabilityFailureCancelsAcceptedHook(t *testing.T) {
 	defer e.Cancel()
 	entered, returned := make(chan context.Context, 1), make(chan error, 1)
 	go func() {
-		returned <- e.callCheckpoint(e.ctx, e.controlCtx, "blocked save", func(ctx context.Context) error {
+		returned <- e.callCheckpoint(e.ctx, e.controlCtx, "", "blocked save", func(ctx context.Context) error {
 			entered <- ctx
 			<-ctx.Done()
 			return ctx.Err()

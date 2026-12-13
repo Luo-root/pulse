@@ -51,7 +51,7 @@ func (e *Execution) stopCheckpoint(op string, err error) error {
 
 // 接纳前检查业务域；接纳后整段由调用方传入的 control 控制取消范围。内部 fail-fast 仍会立即
 // 唤醒业务等待，但不能把已开始的可靠保存变成不确定结果。钩子同步结束，错误照常锁存。
-func (e *Execution) callCheckpoint(ctx, control context.Context, op string, fn func(context.Context) error) (err error) {
+func (e *Execution) callCheckpoint(ctx, control context.Context, node, op string, fn func(context.Context) error) (err error) {
 	if err := e.checkpointErr(); err != nil {
 		return err
 	}
@@ -68,7 +68,11 @@ func (e *Execution) callCheckpoint(ctx, control context.Context, op string, fn f
 			err = e.stopCheckpoint(op, fmt.Errorf("hook panicked (%T)", rec))
 		}
 	}()
-	err = fn(control)
+	// 覆盖整个同步调用，包括 panic 和 Goexit 的展开。共享操作归执行所有。
+	func() {
+		defer e.beginWait(node, WaitCheckpoint, op)()
+		err = fn(control)
+	}()
 	returned = true
 	if err != nil {
 		if failure := e.checkpointErr(); failure != nil {
@@ -94,7 +98,7 @@ func (rc *RunCtx) openCheckpointAttempt(parent, boundary string, limit int) (Che
 	if err := rc.ctx.Err(); err != nil {
 		return result, err
 	}
-	err := rc.exec.callCheckpoint(rc.ctx, rc.controlCtx, "open attempt", func(ctx context.Context) error {
+	err := rc.exec.callCheckpoint(rc.ctx, rc.controlCtx, rc.NodeID(), "open attempt", func(ctx context.Context) error {
 		var err error
 		result, err = rc.exec.checkpoint.hooks.OpenAttempt(ctx, CheckpointAttemptRequest{
 			Site: rc.exec.site, Parent: parent, NodeID: rc.node.id, Boundary: boundary, Limit: limit,
@@ -129,7 +133,7 @@ func (rc *RunCtx) openCheckpointAttempt(parent, boundary string, limit int) (Che
 }
 
 func (rc *RunCtx) failCheckpointAttempt(scope string) error {
-	return rc.exec.callCheckpoint(rc.exec.ctx, rc.exec.controlCtx, "fail attempt", func(ctx context.Context) error {
+	return rc.exec.callCheckpoint(rc.exec.ctx, rc.exec.controlCtx, rc.NodeID(), "fail attempt", func(ctx context.Context) error {
 		// 业务清理取消节点 ctx 不应阻断失败确认；仍保留所属执行的父层控制。
 		return rc.exec.checkpoint.hooks.FailAttempt(ctx, scope)
 	})
@@ -258,7 +262,7 @@ func (e *Execution) finishCheckpointChain(n *Node, rc *RunCtx, ws *writeSet, roo
 		// 在 fail 取消执行域之前区分外部中断与最终真实失败。
 		if !isCheckpointFailure(err) && e.ctx.Err() == nil {
 			for _, terminal := range checkpointFinishes(rc, err) {
-				if ferr := e.callCheckpoint(e.ctx, e.controlCtx, "finish stream", func(ctx context.Context) error {
+				if ferr := e.callCheckpoint(e.ctx, e.controlCtx, n.id, "finish stream", func(ctx context.Context) error {
 					return e.checkpoint.hooks.StreamHooks.Finish(ctx, terminal)
 				}); ferr != nil {
 					return ferr
@@ -306,7 +310,7 @@ func (e *Execution) finishCheckpointChain(n *Node, rc *RunCtx, ws *writeSet, roo
 	if cerr := rc.ctx.Err(); cerr != nil {
 		return cerr
 	}
-	if cerr := e.callCheckpoint(rc.ctx, rc.controlCtx, "commit", func(ctx context.Context) error {
+	if cerr := e.callCheckpoint(rc.ctx, rc.controlCtx, n.id, "commit", func(ctx context.Context) error {
 		return e.checkpoint.hooks.Commit(ctx, CheckpointCommit{Site: e.site, Scope: e.checkpoint.scope, Attempt: root.Scope, Node: r, Streams: terminals})
 	}); cerr != nil {
 		return cerr

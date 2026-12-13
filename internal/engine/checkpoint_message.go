@@ -8,7 +8,7 @@ import (
 )
 
 func (e *Execution) commitCheckpointMessage(ctx, control context.Context, commit CheckpointMessageCommit) error {
-	return e.callCheckpoint(ctx, control, "commit message", func(ctx context.Context) error { return e.checkpoint.hooks.StreamHooks.Commit(ctx, commit) })
+	return e.callCheckpoint(ctx, control, "", "commit message", func(ctx context.Context) error { return e.checkpoint.hooks.StreamHooks.Commit(ctx, commit) })
 }
 
 // checkpointMessage 是 HandleMessage 一次持久尝试的状态视图，不与节点 Retry 共用预算。
@@ -22,7 +22,7 @@ func (rc *RunCtx) openCheckpointMessage(input CheckpointStreamAcknowledgement, l
 		return nil, nil
 	}
 	var result CheckpointMessageAttempt
-	if err := rc.exec.callCheckpoint(rc.ctx, rc.controlCtx, "open message attempt", func(ctx context.Context) error {
+	if err := rc.exec.callCheckpoint(rc.ctx, rc.controlCtx, rc.NodeID(), "open message attempt", func(ctx context.Context) error {
 		var err error
 		result, err = rc.exec.checkpoint.hooks.StreamHooks.OpenMessage(ctx, CheckpointMessageAttemptRequest{
 			Site: rc.exec.site, Scope: rc.exec.checkpoint.scope, Attempt: rc.checkpointAttempt.Scope, NodeID: rc.NodeID(), Input: input, Limit: limit})
@@ -50,7 +50,7 @@ func (rc *RunCtx) failCheckpointMessage(message *checkpointMessage) error {
 	if message == nil {
 		return nil
 	}
-	return rc.exec.callCheckpoint(rc.exec.ctx, rc.exec.controlCtx, "fail message attempt", func(ctx context.Context) error {
+	return rc.exec.callCheckpoint(rc.exec.ctx, rc.exec.controlCtx, rc.NodeID(), "fail message attempt", func(ctx context.Context) error {
 		return rc.exec.checkpoint.hooks.StreamHooks.FailMessage(ctx, message.attempt.Scope)
 	})
 }

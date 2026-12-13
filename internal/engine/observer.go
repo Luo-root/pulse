@@ -489,12 +489,14 @@ func (o aspectObservation) backoff(rc *RunCtx, a CheckpointAttempt, parent strin
 	o.emit(e)
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
+	end := rc.beginWait(WaitRetry, "node")
 	var err error
 	select {
 	case <-timer.C:
 	case <-rc.ctx.Done():
 		err = rc.ctx.Err()
 	}
+	end()
 	e.Phase, e.Err, e.Duration = AspectBackoffFinished, err, time.Since(start)
 	return o.emit(e)
 }

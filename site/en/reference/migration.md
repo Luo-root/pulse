@@ -145,6 +145,8 @@ Build static subtrees at assembly time. Supply per-run values through input port
 
 ## Migrate observation, results, and retry
 
+`flow.Snapshot` gains a `Waits` field. Use named fields for literal snapshots, such as `flow.Snapshot{Graph: graph, Nodes: nodes}`. Serializing the full snapshot includes this new field. Opt in to wait tracking with `flow.WithExecWaitTracking()`.
+
 Each nested execution appends its own mount and sequence to the parent ID. For example, `root#1/a#2/a/b#3` becomes `root#1/a#2/b#3`. Use `Site.Execution` to distinguish instances, `Site.Path` to locate the mount (`a/b` here), and Durable's RunID to correlate a persisted run.
 
 Every custom Observer callback receives Site. Preserve Execution and nonempty Path in records rather than grouping concurrent runs by Graph alone. Give each run a fresh TraceID. WithExecObserver overrides are suitable when reusing a definition.

@@ -157,8 +157,8 @@ func (rc *RunCtx) finishStreamReaders(err error) error {
 			// 但端点可能尚未发布；在本栈等待到达后记退出账，不能漏掉义务。
 			// 正常缺失不产生端点，也不产生读取义务；失败时不再等新输入。
 			if st == slotPending && (err == nil || isSkipped(err)) {
-				cause := rc.waitStream(func(ctx context.Context) error {
-					_, waitErr := input.wait(ctx)
+				cause := rc.waitStream(func(context.Context) error {
+					_, waitErr := rc.waitInput(input, ref.name)
 					return waitErr
 				})
 				if cause != nil && !isSkipped(cause) {

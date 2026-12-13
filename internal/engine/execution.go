@@ -70,7 +70,9 @@ type Execution struct {
 	errReason NodeFinishReason
 	// states 在启动时按 graph.nodes 的声明顺序分配，受 mu 保护。
 	states []nodeRuntime
-	wg     sync.WaitGroup
+	// waits 启用时由 mu 保护。以每次等待的身份登记，避免并发清理互相覆盖。
+	waits map[*WaitState]struct{}
+	wg    sync.WaitGroup
 	// 流共享初始化和已接受的宿主可靠操作；入口与封口同用 mu，封口后不再 Add。
 	streamWork    sync.WaitGroup
 	streamClosing bool
@@ -145,6 +147,9 @@ func (g *Graph) newExecution(ctx, control context.Context, mount string, parent 
 		e.observer = parent.observer
 		e.lim = parent.lim
 		e.aspects = parent.aspects
+	}
+	if cfg.trackWaits || (parent != nil && parent.waits != nil) {
+		e.waits = make(map[*WaitState]struct{})
 	}
 	if cfg.checkpoint != nil {
 		c := *cfg.checkpoint
@@ -655,12 +660,19 @@ type ExecOption func(*execConfig)
 // execConfig 是一次运行的覆盖项；每项都带一个「给了没有」的标记，
 // 否则零值（nil 出口、0 名额）分不出「没给」与「给了零值」。
 type execConfig struct {
+	trackWaits  bool
 	observer    Observer
 	observerSet bool
 	maxRunning  int
 	quotaSet    bool
 	aspects     []Aspect
 	checkpoint  *checkpointConfig
+}
+
+// WithExecWaitTracking 为本次执行及其子执行记录引擎可见的等待，供 Snapshot.Waits 查询。
+// 默认关闭。启用后每次实际等待记录开始时间及目标，解除时移除。
+func WithExecWaitTracking() ExecOption {
+	return func(c *execConfig) { c.trackWaits = true }
 }
 
 // WithExecObserver 让**这一次运行**用这个观察者，压过定义上 `WithObserver` 声明的那一个。

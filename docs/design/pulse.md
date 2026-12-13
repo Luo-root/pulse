@@ -50,6 +50,7 @@
 | --- | --- | --- |
 | 哪些节点存在依赖 | `Graph.Topology` | 静态节点、端口、边和挂载 |
 | 节点现在处于什么状态 | `Execution.Snapshot` | 分层取样的状态和最新子执行，采样期间其他节点可能推进 |
+| 节点还在等什么 | 启用 `WithExecWaitTracking` 后读取 `Snapshot.Waits` | 每份执行按单次等待登记和解除，快照复制当前记录。共用端点的操作可以属于执行，业务内部阻塞由宿主观测 |
 | 哪条边正在等待 | `Topology.Mermaid` 配合 `WithMermaidSnapshot` | 按图 ID、挂载路径和节点 ID 叠加运行状态 |
 | 最终输出是什么 | `flow.ReadOutput` | `Wait` 完成后读取本次执行的同名同类型声明出口。先检查错误，再判断槽状态 |
 | 如何记录多个运行 | `flow.Observer`、`observe.NewRecordObserver` | `Site` 区分图、执行和挂载位置。切面事件补充重试和超时信息 |

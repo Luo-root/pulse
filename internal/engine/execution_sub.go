@@ -187,7 +187,7 @@ func bridgeOutputs(rc *RunCtx, id string, binds []SubBind, sub *Execution) error
 		if st == slotPending {
 			// 无节点的透传 child 可以先完成，而所绑定的来源仍在运行。
 			// Wait 的清理已取消 child.ctx，故这里用挂载节点的取消域等真实来源。
-			if _, err := s.wait(rc.Context()); err != nil && !isSkipped(err) {
+			if _, err := rc.waitInput(s, b.parent.name); err != nil && !isSkipped(err) {
 				return err
 			}
 			st, _ = s.snapshot()
@@ -288,7 +288,7 @@ func (g *Graph) subStreamBoundary(rc *RunCtx, binds []SubBind) (*subStreamBounda
 		if !b.in || !isLiveStreamType(b.child.typ) || (!boundary.used[b.child] && !exported[key.group]) {
 			continue // 未读取也未导出的入口不增加整个 Sub 的等待门。
 		}
-		_, err := rc.readTarget(b.parent).wait(rc.Context())
+		_, err := rc.waitInput(rc.readTarget(b.parent), b.parent.name)
 		if isSkipped(err) {
 			rootSkipped[b.child.name] = true
 		} else if err != nil {

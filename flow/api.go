@@ -1155,8 +1155,8 @@ type KeyState = engine.KeyState
 
 // NodeState 是某个节点在本次执行中的读数；不包含业务值。
 //
-// waiting 的节点若还有 pending 输入，在等输入；输入全到达（或没有输入），则是在等
-// 进入 Run 的机会。切面可以扩展等待，不能据此保证它正阻塞在限额上。
+// 状态描述生命周期。开启 WithExecWaitTracking 后，Snapshot.Waits 另列等待事实，
+// 例如 running 节点也可能在等受管流容量。
 // Child 是挂载点最后一次创建的子 Execution 的活句柄：失败尝试也保留，尚未建出则为 nil。
 // 它不是递归拷贝，进一步查看时调 Child.Snapshot；这会取得另一个时刻的读数。
 //
@@ -1183,8 +1183,25 @@ type NodeState = engine.NodeState
 //	struct {
 //		Graph GraphState
 //		Nodes []NodeState
+//		// Waits 按开始时间列出本层仍在进行的等待。未开启跟踪或没有等待时为空。
+//		Waits []WaitState
 //	}
 type Snapshot = engine.Snapshot
+
+// WaitReason 标识引擎正在等待的条件。用户函数内部的任意阻塞由业务自行观测。
+type WaitReason = engine.WaitReason
+
+// WaitState 描述本次执行的一个等待区间，挂载位置取所在快照的 Graph.Path。
+// NodeID 为空表示执行级操作。Target 为输入键、流来源键、退避对象（node/message）
+// 或正在调用的检查点操作名。额度等待没有键。Since 是进入该等待的时间。
+//
+//	struct {
+//		NodeID string
+//		Reason WaitReason
+//		Target string
+//		Since  time.Time
+//	}
+type WaitState = engine.WaitState
 
 // StreamOption 配置流式辅助件（`Produce` / `Consume` / `Tee`）。
 //
@@ -1527,6 +1544,14 @@ const (
 	SlotStateSkipped = engine.SlotStateSkipped
 )
 const (
+	WaitInput          = engine.WaitInput
+	WaitQuota          = engine.WaitQuota
+	WaitStreamCapacity = engine.WaitStreamCapacity
+	WaitStreamMessage  = engine.WaitStreamMessage
+	WaitRetry          = engine.WaitRetry
+	WaitCheckpoint     = engine.WaitCheckpoint
+)
+const (
 	// SourceNone 表示**没有来源**：`Requires` 上表示还没人喂它（那种图 `Start`
 	// 会拒），`Provides` 上恒为它——一条输出的来源就是它自己那个节点。要看
 	// 「谁喂了这条输入」走 `Edges`，不要在 `Provides` 上找。
@@ -1620,6 +1645,12 @@ func SetMessageState[T any](rc *RunCtx, name string, value T) error {
 // 非可续读来源也会保存消息内容，可恢复 completed 来源的未确认尾部。
 func WithStreamSource(id string, resumable bool) StreamOption {
 	return engine.WithStreamSource(id, resumable)
+}
+
+// WithExecWaitTracking 为本次执行及其子执行记录引擎可见的等待，供 Snapshot.Waits 查询。
+// 默认关闭。启用后每次实际等待记录开始时间及目标，解除时移除。
+func WithExecWaitTracking() ExecOption {
+	return engine.WithExecWaitTracking()
 }
 
 // WithExecObserver 让**这一次运行**用这个观察者，压过定义上 `WithObserver` 声明的那一个。
