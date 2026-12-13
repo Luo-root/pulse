@@ -106,4 +106,6 @@ Pass `flow.WithExecWaitTracking()` when creating an execution and inspect `exec.
 
 `KeyRef` is the public alias for an opaque key reference. Obtain dependency lists from typed keys with `Requires` and `Provides`, or resolve dynamic declarations with `Registry.ResolveKey` and `Registry.KeyRefs`. Use valid references with `PortRef`, `InRef`, and `OutRef`. A zero reference cannot declare a port.
 
+For dynamically assembled ordinary outlets, `port.Read(e)` returns `(any, SlotState, error)`. It matches the outlet name and actual type on the execution's graph and shares access and completion checks with `ReadOutput`. After successful completion, inspect the state. A `ready` value can be `nil`. Both `skipped` and `pending` return `nil`. `port.IsStream()` identifies ports declared as managed streams or native channels. Host readers of managed streams register with `SubscribeStream` before starting. [YAML example](../site/en/guide/assembly.md)
+
 `Registry.TypeTagOf` and `KeyShape.Type` on a Go graph use the same labels. For example, `flow.Site` and `flow.Stream[int]` have the tags `pulse.Site` and `pulse.Stream[int]`. These labels are independent of Go import aliases and the engine's defining package path. [Migration guide](../site/en/reference/migration.md) · [Go API documentation](https://pkg.go.dev/github.com/Luo-root/pulse/flow)

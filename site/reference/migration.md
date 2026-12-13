@@ -169,6 +169,8 @@ Timeout 在到期后取消内层并等待体退出。原来依赖“时限到达
 
 ## 迁移 YAML 与恢复集成
 
+`yaml.Document` 新增 `Outputs`，`yaml.LoadOptions` 新增 `AllowedOutputs`。按位置构造这两种结构体的 Go 代码需要改用具名字段，例如 `yaml.LoadOptions{GraphID: "report"}`。旧文档可以继续由宿主手动声明出口。采用根层 `outputs` 前先升级加载器并配置宿主允许的端口，旧加载器会拒绝未知字段。回退时先恢复原配置与手动声明。 [装配示例](../guide/assembly.md)
+
 YAML Load 返回定义和 SeedPlan，装配选项不绑定执行上下文。每次运行调用 plan.Inputs，再把 ctx 与 Inputs 传给运行入口。根图补充声明应在 Validate 前完成。
 
 Analyze 接收 YAML 字节与 LoadOptions，不需要 Registry；类型只是文档标签，仍需 Load 和 Inputs 核对真实类型与值。运行中的观察者与 per-run 配置通过定义或 Execution 入口安装，不能依赖声明预览执行这些回调。

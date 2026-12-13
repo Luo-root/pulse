@@ -116,7 +116,7 @@ Use `g.Run(ctx, in)` when you only need to wait for completion. Use `NewExecutio
 | [github.com/Luo-root/pulse/flow](flow/README_en.md) | Declare dependencies, read and write data, run workflows, and handle streams and checkpoints | `Requires`, `Get`, `Set`, `ReadOutput`, `Stream` |
 | [github.com/Luo-root/pulse/fault](fault/README_en.md) | Identify skips, business failures, and checkpoint errors | `NoValue`, `ErrSkipped`, `CheckpointError` |
 | [github.com/Luo-root/pulse/observe](observe/README_en.md) | Send execution events to logs or custom sinks | `NewRecordObserver`, `Sink` |
-| [github.com/Luo-root/pulse/yaml](yaml/README_en.md) | Analyze configuration, assemble graphs, and prepare inputs | `Analyze`, `Load`, `SeedPlan.Inputs` |
+| [github.com/Luo-root/pulse/yaml](yaml/README_en.md) | Analyze configuration, assemble graphs, prepare inputs and list authorized outlets | `Analyze`, `Load`, `SeedPlan.Inputs`, `SeedPlan.Outputs` |
 
 Call methods such as `g.Add(node)` and `g.Validate()` on the graph. Run `go doc github.com/Luo-root/pulse/flow Graph` in your application module to see their signatures and behavior.
 

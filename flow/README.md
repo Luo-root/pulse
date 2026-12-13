@@ -106,4 +106,6 @@ func run(ctx context.Context) error {
 
 `KeyRef` 是键引用的公开别名，引用内容由引擎维护。用 `Requires` 和 `Provides` 从类型化键生成依赖列表，或用 `Registry.ResolveKey` 和 `Registry.KeyRefs` 解析动态声明。有效的引用可传给 `PortRef`、`InRef` 和 `OutRef`。零值引用不能声明端口。
 
+动态装配的普通出口可用 `port.Read(e)` 读取，返回 `(any, SlotState, error)`。端口按执行所属图的出口名和真实类型匹配，与 `ReadOutput` 共用权限与终态检查。成功收尾后先看状态，`ready` 的值可以是 `nil`，`skipped` 和 `pending` 返回 `nil`。`port.IsStream()` 识别声明为受管流或原生 channel 的端口，受管流须在启动前调用 `SubscribeStream` 登记宿主读取组。 [YAML 装配示例](../site/guide/assembly.md)
+
 `Registry.TypeTagOf` 与 Go 图的 `KeyShape.Type` 使用相同的标签。比如 `flow.Site` 和 `flow.Stream[int]` 的标签分别为 `pulse.Site` 和 `pulse.Stream[int]`。这些标签与 Go 的导入别名、运行时定义路径相互独立。 [迁移说明](../site/reference/migration.md) · [Go API 文档](https://pkg.go.dev/github.com/Luo-root/pulse/flow)

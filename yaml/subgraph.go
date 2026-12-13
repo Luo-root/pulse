@@ -37,9 +37,8 @@ import (
 // 那一次运行）按尝试重来——每次尝试各建一份新的子执行，失败那一次的桥回随它那条写暂存
 // 一起作废（引擎的 attempt 写集，见 `flow.Retry`）。Go 侧同一个形状同一条语义。
 
-// GraphSpec 是一张可复用子图的声明：形状与顶层文档一样（`seeds` + `nodes`），
-// 但**没有**自己的 `graphs`——子图引用的是文档顶层那一张**扁平**的表（名字在
-// 文档内唯一），递归靠「图引用图」表达，环在 `Load` 期拦掉。
+// GraphSpec 声明可复用子图的说明、seeds 和 nodes，子图出口由各挂载点的 out 指定。
+// graphs 和 outputs 属于文档根层。子图统一引用顶层表，Load 会拒绝循环引用。
 type GraphSpec struct {
 	// Description 落到**这张 spec 装出来的每张子图**的 `Description()`（一处挂载
 	// 一张）；`""` = 没写。根图的那条在文档顶层。

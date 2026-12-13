@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/Luo-root/pulse"
+	"github.com/Luo-root/pulse/fault"
 	"github.com/Luo-root/pulse/flow"
 	goyaml "gopkg.in/yaml.v3"
 )
@@ -27,6 +29,8 @@ type Document struct {
 	Nodes  []NodeSpec           `yaml:"nodes"`
 	// Observer 仅文档提示位：Load 忽略。观察者走 LoadOptions.Graph / ObserverFor。
 	Observer string `yaml:"observer"`
+	// Outputs 按文档顺序声明根图的普通结果，须经 LoadOptions.AllowedOutputs 授权。
+	Outputs []KeySpec `yaml:"outputs,omitempty"`
 }
 
 // KeySpec 是 YAML 中的 {name, type}。
@@ -88,14 +92,21 @@ type SeedPlanEntry struct {
 	From SeedFrom
 }
 
-// SeedPlan 装图产物：宿主按条目给**这一次运行**的输入。
-//
-// 它**不再往图里写值**：值属于一次运行，`Graph` 是定义。宿主拿到图之后按需要跑几次就
-// 调几次 `Inputs`（每个执行一份输入；同一份 `Inputs` 传给两次运行也是两次独立的运行，
-// 但通常每次新取一份更清楚）。
+// SeedPlan 保存根图的输入计划和文档声明的出口。每次执行前用 Inputs 准备值，
+// 执行成功收尾后可按 Outputs 返回的端口读取结果。
 type SeedPlan struct {
 	Entries []SeedPlanEntry
 	reg     *flow.Registry
+	outputs []flow.Port
+}
+
+// Outputs 按文档顺序返回获准的根图出口副本。只列出 outputs 请求的端口，
+// 宿主另行声明的出口由宿主自行管理。用每个端口的 Read 读取本次执行的结果。
+func (p *SeedPlan) Outputs() []flow.Port {
+	if p == nil {
+		return nil
+	}
+	return slices.Clone(p.outputs)
 }
 
 // Inputs 把计划解析成一次运行的输入。resolve 负责 literal 以外的取值。
@@ -181,6 +192,9 @@ type LoadOptions struct {
 	//
 	// 返回 nil = 这一层按继承走（子图会继承父图的观察者）。
 	ObserverFor func(path string) flow.Observer
+	// AllowedOutputs 指定文档可请求的普通出口。默认拒绝所有请求，按键名和真实 Go
+	// 类型核对。授权本身不声明端口。Analyze 只检查文档与接线，忽略此字段。
+	AllowedOutputs []flow.Port
 }
 
 // newRootGraph 为校验根与真实根应用同一份选项。未引用模板只取校验根的 Defaults。
@@ -291,10 +305,46 @@ func decodeDocument(data []byte, opts LoadOptions) (Document, error) {
 	return doc, nil
 }
 
+// resolveOutputs 用注册表核对真实类型，按同名同类型的端口匹配宿主授权。
+func resolveOutputs(specs []KeySpec, reg *flow.Registry, allowed []flow.Port) ([]flow.Port, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	permitted := make(map[flow.Port]bool, len(allowed))
+	for _, port := range allowed {
+		permitted[port] = true
+	}
+	ports := make([]flow.Port, 0, len(specs))
+	for i, spec := range specs {
+		ref, err := reg.ResolveKey(spec.Name, spec.Type)
+		if err != nil {
+			return nil, fmt.Errorf("pulse/yaml: outputs[%d]: %w", i, err)
+		}
+		port := flow.PortRef(ref)
+		unused, ok := permitted[port]
+		if !ok {
+			return nil, fmt.Errorf("pulse/yaml: outputs[%d]: %q is not allowed by the host (%w)", i, spec.Name, fault.ErrUndeclared)
+		}
+		if !unused {
+			return nil, fmt.Errorf("pulse/yaml: outputs[%d]: duplicate key %q", i, spec.Name)
+		}
+		if port.IsStream() {
+			return nil, fmt.Errorf("pulse/yaml: outputs[%d]: %q is a stream, expected an ordinary output", i, spec.Name)
+		}
+		permitted[port] = false
+		ports = append(ports, port)
+	}
+	return ports, nil
+}
+
 // loadDocument 共用装配器，不把已解码的声明再编码成 YAML。
 // newRoot 只区分真实定义与 Analyze 的占位定义，后续接线和结构检查仍共用。
 // inspect 可选地检查已装完的校验树（包括未引用模板）；Analyze 用它核对宿主绑定的标签。
-func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot func(string, string, LoadOptions) (*flow.Graph, error), inspect func(*flow.Topology, GraphSpec) error) (*flow.Graph, *SeedPlan, error) {
+func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot func(string, string, LoadOptions) (*flow.Graph, error), inspect func(*flow.Topology, GraphSpec, []KeySpec) error) (*flow.Graph, *SeedPlan, error) {
+	outputs, err := resolveOutputs(doc.Outputs, reg, opts.AllowedOutputs)
+	if err != nil {
+		return nil, nil, err
+	}
 	referenced := referencedGraphs(doc)
 
 	// 装图分两遍，判据只写一份：先装一棵**只装不跑的校验树**（子图一律静态挂、不建出口），
@@ -320,23 +370,23 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 	if err != nil {
 		return nil, nil, err
 	}
-	// 先完成整树装配与入口声明，再用根视图核对各挂载点。接线形状仍由
+	// 先完成整树装配与端口声明，再用根视图核对各挂载点。接线形状仍由
 	// subBinds / Sub / Add 当场报；静态事实不能在子图未接入完整祖先链时判断。
 	// 根层自己的来源 / 环 / 流式问题仍留给宿主补装后的 Topology / Validate / Start。
 	if err := a.addNodes(checkRoot, doc.Nodes, mount{id: opts.GraphID}); err != nil {
 		return nil, nil, err
 	}
 	// 根 seed 的来源声明也先对账：与节点产出冲突时，不能先调用真图的 ObserverFor。
-	// 这里只声明入口，不取值，也不扩大成根图的完整 Validate。
-	if err := declareSeedInputs(checkRoot, doc.Seeds, reg); err != nil {
-		return nil, nil, fmt.Errorf("pulse/yaml: seeds: %w", err)
+	// 这里只声明端口，不取值，也不扩大成根图的完整 Validate。
+	if err := declareRootPorts(checkRoot, doc.Seeds, reg, outputs); err != nil {
+		return nil, nil, err
 	}
 	checkTop := checkRoot.Topology()
 	if err := a.checkSubgraphs(checkTop, doc.Nodes); err != nil {
 		return nil, nil, err
 	}
 	if inspect != nil {
-		if err := inspect(checkTop, GraphSpec{Seeds: doc.Seeds, Nodes: doc.Nodes}); err != nil {
+		if err := inspect(checkTop, GraphSpec{Seeds: doc.Seeds, Nodes: doc.Nodes}, doc.Outputs); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -388,7 +438,7 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 			return nil, nil, fmt.Errorf("pulse/yaml: graph %q: %w", name, top.Problems[0])
 		}
 		if inspect != nil {
-			if err := inspect(top, spec); err != nil {
+			if err := inspect(top, spec, nil); err != nil {
 				return nil, nil, fmt.Errorf("pulse/yaml: graph %q: %w", name, err)
 			}
 		}
@@ -397,7 +447,7 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 	// 宿主的 seeds 也在装图之前对完账：这条检查会失败，而它原来排在根图
 	// 后面——失败返回 `nil, nil, err` 时，那张刚建好的根图就没人认领了
 	// （同一份坏文档反复加载 = 每次都留下一张）。
-	plan := &SeedPlan{reg: reg}
+	plan := &SeedPlan{reg: reg, outputs: outputs}
 	for i, s := range doc.Seeds {
 		if _, err := reg.ResolveKey(s.Key.Name, s.Key.Type); err != nil {
 			return nil, nil, fmt.Errorf("pulse/yaml: seeds[%d]: %w", i, err)
@@ -432,10 +482,20 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 	// 而「声明归端口、值归运行输入」之后不声明就成了「没人提供、也不是入口」。
 	// 声明之后：`Validate()` 分得清「宿主忘了喂」与「没人会写它」，
 	// `NewExecution` 也能在启动前把「这一次没喂」当场报出来。
-	if err := declareSeedInputs(g, doc.Seeds, reg); err != nil {
-		return nil, nil, fmt.Errorf("pulse/yaml: seeds: %w", err)
+	if err := declareRootPorts(g, doc.Seeds, reg, outputs); err != nil {
+		return nil, nil, err
 	}
 	return g, plan, nil
+}
+
+func declareRootPorts(g *flow.Graph, seeds []SeedSpec, reg *flow.Registry, outputs []flow.Port) error {
+	if err := declareSeedInputs(g, seeds, reg); err != nil {
+		return fmt.Errorf("pulse/yaml: seeds: %w", err)
+	}
+	if err := g.DeclareOutput(outputs...); err != nil {
+		return fmt.Errorf("pulse/yaml: outputs: %w", err)
+	}
+	return nil
 }
 
 // declareSeedInputs 把 `seeds:` 里那几条键声明成**这一层的入口**。

@@ -68,6 +68,14 @@ func readOutputWant[T any](t *testing.T, e *Execution, k Key[T], want T, state S
 	if err != nil || st != state || !reflect.DeepEqual(v, want) {
 		t.Fatalf("ReadOutput(%q) = (%#v, %q, %v), want (%#v, %q, nil)", k.Name(), v, st, err, want, state)
 	}
+	var expected any
+	if state == SlotStateReady {
+		expected = want
+	}
+	raw, got, err := NewPort(k).Read(e)
+	if err != nil || got != state || !reflect.DeepEqual(raw, expected) {
+		t.Fatalf("动态出口 %q 得到 (%#v, %q, %v)，期望 (%#v, %q, nil)", k.Name(), raw, got, err, expected, state)
+	}
 }
 
 func readOutputError[T any](t *testing.T, e *Execution, k Key[T], cause error) {
@@ -82,6 +90,10 @@ func readOutputError[T any](t *testing.T, e *Execution, k Key[T], cause error) {
 	}
 	if cause == nil && (errors.Is(err, fault.ErrGraphNotStarted) || errors.Is(err, fault.ErrUndeclared)) {
 		t.Fatalf("contract/lifecycle error must be plain, got %v", err)
+	}
+	raw, state, readErr := NewPort(k).Read(e)
+	if raw != nil || state != "" || readErr == nil || (cause != nil && !errors.Is(readErr, cause)) {
+		t.Fatalf("动态出口 %q 应保留读取错误 %v，得到 (%#v, %q, %v)", k.Name(), cause, raw, state, readErr)
 	}
 }
 

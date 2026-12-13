@@ -116,7 +116,7 @@ func main() {
 | [github.com/Luo-root/pulse/flow](flow/README.md) | 声明依赖、读写数据、控制执行、处理流与检查点 | `Requires`、`Get`、`Set`、`ReadOutput`、`Stream` |
 | [github.com/Luo-root/pulse/fault](fault/README.md) | 判断跳过、业务失败与可靠提交错误 | `NoValue`、`ErrSkipped`、`CheckpointError` |
 | [github.com/Luo-root/pulse/observe](observe/README.md) | 将运行事件写入日志或自定义出口 | `NewRecordObserver`、`Sink` |
-| [github.com/Luo-root/pulse/yaml](yaml/README.md) | 分析配置、装配图、准备输入 | `Analyze`、`Load`、`SeedPlan.Inputs` |
+| [github.com/Luo-root/pulse/yaml](yaml/README.md) | 分析配置、装配图、准备输入、列出获准出口 | `Analyze`、`Load`、`SeedPlan.Inputs`、`SeedPlan.Outputs` |
 
 图的操作直接从对象上调用，例如 `g.Add(node)` 与 `g.Validate()`。在应用模块中运行 `go doc github.com/Luo-root/pulse/flow Graph`，可查阅这些方法的签名与行为。
 

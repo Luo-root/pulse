@@ -27,6 +27,7 @@ description: Assemble a reusable summary step
 seeds:
   - key: {name: topic, type: string}
     from: {kind: literal, value: Pulse}
+outputs: [{name: report, type: string}]
 graphs:
   summarize:
     description: Add a prefix
@@ -80,11 +81,9 @@ func run() error {
 	}
 	g, plan, err := yaml.Load([]byte(document), reg, yaml.LoadOptions{
 		GraphID: "yaml-demo", MaxRunning: 2,
+		AllowedOutputs: []flow.Port{pulse.NewPort(report)},
 	})
 	if err != nil {
-		return err
-	}
-	if err := g.DeclareOutput(pulse.NewPort(report)); err != nil {
 		return err
 	}
 	if err := g.Validate().Err(); err != nil {
@@ -105,11 +104,13 @@ func run() error {
 	if err := e.Wait(); err != nil {
 		return err
 	}
-	value, state, err := flow.ReadOutput(e, report)
-	if err != nil {
-		return err
+	for _, port := range plan.Outputs() {
+		value, state, err := port.Read(e)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s=%v state=%s\n", port.Name(), value, state)
 	}
-	fmt.Printf("report=%s state=%s\n", value, state)
 	return nil
 }
 
@@ -137,7 +138,9 @@ go run .
 report=about Pulse state=ready
 ```
 
-`Load` 查注册表并装配定义，不运行业务体，也不读取外部输入。`plan.Inputs` 解析根层输入计划；子图 literal 在挂载处形成 Fix。宿主在 Validate 前补充根出口，并由 NewExecution/Start/Wait 控制本次运行。
+`Load` 查注册表并装配定义。`plan.Inputs` 解析根层输入，子图 literal 在挂载处形成 Fix。`outputs` 请求导出 `report`，宿主通过 `AllowedOutputs` 授权同名同类型的端口。默认拒绝全部文档出口。`Analyze` 只预览端口和标签，实际权限与类型由 `Load` 核验。
+
+`plan.Outputs()` 按文档顺序列出获准的普通出口。`Wait` 成功后用 `port.Read(e)` 读取，先检查错误，再看 `ready`、`skipped` 或 `pending`。宿主还可在 `Validate` 前用 `DeclareOutput` 增加自己的出口，再通过 `flow.ReadOutput` 读取。这些额外端口由宿主单独管理。受管流需要宿主在 `Start` 前调用 `SubscribeStream`。 [输入输出契约](./inputs-outputs.md)
 
 ## 文档字段
 
@@ -148,6 +151,7 @@ report=about Pulse state=ready
 | `seeds[].key` | `{name, type}`，必须与注册表对应 |
 | `seeds[].from` | `kind` 为 literal、env、file、context；缺省 kind 按 literal 处理 |
 | `seeds[].skip` | true 表示本次正常跳过，该条 from 不取值 |
+| `outputs[]` | 根层 `{name, type}`，仅可请求允许的普通结果，同名重复报错 |
 | `nodes[].id` / `description` | 节点身份与说明 |
 | `nodes[].uses` | 注册表中的业务函数名 |
 | `nodes[].requires` / `provides` | 工厂节点的键声明列表 |

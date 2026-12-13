@@ -716,9 +716,20 @@ type KeyRef = engine.KeyRef
 //
 // 端口描述静态接线。宿主通过 [Seed] 将本次执行的入口值写入 [Inputs]。
 //
+//	func (p Port) IsStream() bool
+//
+// IsStream 报告端口的声明类型是否为受管流或原生 channel。
+//
 //	func (p Port) Name() string
 //
 // Name 是这条端口声明的键名（与 `Key.Name()` 同一个名字）。
+//
+//	func (p Port) Read(e *Execution) (value any, state SlotState, err error)
+//
+// Read 按端口的名字和真实类型读取 e 的声明出口，适用于装配时才确定类型的结果。
+// 与 [ReadOutput] 共用终态和权限检查。端口没有图身份，读取以 e 所属图为准。
+// 先检查 err，再区分 ready（包括合法的 nil）、skipped 和 pending。后两种状态返回 nil。
+// 运行中的受管流使用 [SubscribeStream] 在 Start 前登记读取组。
 //
 //	func (p Port) String() string
 //

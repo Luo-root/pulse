@@ -289,11 +289,28 @@ func (e *Execution) recordChild(n *Node, child *Execution) {
 // slice、map、指针等返回原业务值，不深拷贝；宿主对值的并发修改，以及节点自己启动的
 // 后台写入，不在本函数的并发保证内。
 func ReadOutput[T any](e *Execution, k Key[T]) (value T, state SlotState, err error) {
+	raw, state, err := NewPort(k).Read(e)
+	// nil 接口没有动态类型。声明类型已经核对，ready 的 nil 仍是合法结果。
+	if raw == nil || err != nil {
+		return value, state, err
+	}
+	out, ok := raw.(T)
+	if !ok {
+		return value, "", fmt.Errorf("pulse: ReadOutput: key %q type assertion failed", k.Name())
+	}
+	return out, state, nil
+}
+
+// Read 按端口的名字和真实类型读取 e 的声明出口，适用于装配时才确定类型的结果。
+// 与 [ReadOutput] 共用终态和权限检查。端口没有图身份，读取以 e 所属图为准。
+// 先检查 err，再区分 ready（包括合法的 nil）、skipped 和 pending。后两种状态返回 nil。
+// 运行中的受管流使用 [SubscribeStream] 在 Start 前登记读取组。
+func (p Port) Read(e *Execution) (value any, state SlotState, err error) {
 	if e == nil || e.graph == nil || e.ctx == nil {
 		return value, "", fmt.Errorf("pulse: ReadOutput: nil or zero Execution: create it with NewExecution")
 	}
 
-	ref := k.asRef()
+	ref := p.ref
 	g := e.graph
 	g.mu.Lock()
 	declared := g.hasOutputPortLocked(ref)
@@ -328,13 +345,5 @@ func ReadOutput[T any](e *Execution, k Key[T]) (value T, state SlotState, err er
 	if st != slotReady {
 		return value, publicSlotState(st), nil
 	}
-	// nil 接口没有动态类型，不能用 raw.(T) 判为类型错误；端口类型已在上面核对。
-	if raw == nil {
-		return value, SlotStateReady, nil
-	}
-	out, ok := raw.(T)
-	if !ok {
-		return value, "", fmt.Errorf("pulse: ReadOutput: key %q type assertion failed", ref.name)
-	}
-	return out, SlotStateReady, nil
+	return raw, SlotStateReady, nil
 }
