@@ -159,9 +159,7 @@ func HandleMessage[T any](rc *RunCtx, delivery Delivery[T], fn func(*RunCtx, T) 
 		if frame.err == nil && (err == nil || isSkipped(err)) {
 			return frame.commit(rc, delivery.ack)
 		}
-		if canceled := rc.exec.Context().Err(); canceled != nil {
-			return canceled // 宿主中断保留持久 active 尝试，不消耗下一次预算。
-		}
+		// 宿主中断保留持久 active 尝试。回调的原始错误可能还包含独立业务失败。
 		if isCheckpointFailure(err) || rc.exec.contextErr(rc.exec.ctx) != nil {
 			return err
 		}
@@ -458,7 +456,7 @@ func (m *messageAttempt) commitWithOperations(rc *RunCtx, input messageConfirmat
 		return changed, err
 	}
 	// 持门但不持状态锁：同步确认期间 Nack / Stop / 可靠追加不能插入。
-	if err := rc.Context().Err(); err != nil {
+	if err := rc.exec.contextErr(rc.Context()); err != nil {
 		return nil, err
 	}
 	if err := m.checkpointCommit(rc, acknowledgement, appends); err != nil {

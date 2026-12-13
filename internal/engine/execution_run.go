@@ -23,7 +23,11 @@ func (e *Execution) failResult(err error) (error, NodeFinishReason) {
 	result := err
 	if reason == NodeCanceled {
 		// fail-fast 可能早于宿主取消传播到 e.ctx。先保存图的取消原因，节点仍返回原错。
-		result = e.cancellationResult(err)
+		ctx := e.ctx
+		if ctx.Err() == nil && e.hostCtx != nil {
+			ctx = e.hostCtx
+		}
+		result = cancellationResult(ctx, err)
 	}
 	e.mu.Lock()
 	if e.err == nil {
@@ -55,12 +59,8 @@ func (e *Execution) contextErr(ctx context.Context) error {
 	return e.hostCtx.Err()
 }
 
-// cancellationResult 在锁外采样。优先保留已经生效的执行域原因，避免后来的宿主取消覆盖它。
-func (e *Execution) cancellationResult(result error) error {
-	ctx := e.ctx
-	if ctx.Err() == nil && e.hostCtx != nil {
-		ctx = e.hostCtx
-	}
+// cancellationResult 为图级取消补充原因，保留节点错误和标准取消判据。
+func cancellationResult(ctx context.Context, result error) error {
 	status := ctx.Err()
 	if status == nil {
 		return result

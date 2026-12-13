@@ -1035,6 +1035,40 @@ func (c delayedHostContext) AfterFunc(f func()) func() bool {
 	})
 }
 
+type hostWithErrHook struct {
+	context.Context
+	onErr func()
+}
+
+func (h *hostWithErrHook) Err() error {
+	if h.onErr != nil {
+		h.onErr()
+	}
+	return h.Context.Err()
+}
+
+func TestWaitCancelDuringHostSample(t *testing.T) {
+	host := &hostWithErrHook{Context: t.Context()}
+	g := mustNew(t, host, "cancel-before-latch")
+	e, err := g.NewExecution(host, Inputs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var before error
+	host.onErr = sync.OnceFunc(func() {
+		e.Cancel()
+		before = e.Err()
+	})
+	result := e.Wait()
+	if !errors.Is(before, context.Canceled) || !errors.Is(result, context.Canceled) ||
+		e.Wait() != result || e.Err() != result || e.Snapshot().Graph.Status != GraphStatusCanceled {
+		t.Fatalf("锁存前 Err=%v，Wait=%v，锁存后 Err=%v", before, result, e.Err())
+	}
+}
+
 func TestHostCancellationBeforeExecutionNotification(t *testing.T) {
 	for _, mode := range []string{"empty", "ordinary", "retry", "checkpoint", "mixed"} {
 		t.Run(mode, func(t *testing.T) {

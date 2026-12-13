@@ -405,7 +405,20 @@ func TestMessageWaitsForWholeBatchBeforeAnyPublication(t *testing.T) {
 }
 
 func TestMessageCanceledCapacityWaitDoesNotConfirmOrPublish(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		t.Run(fmt.Sprintf("host=%t", host), func(t *testing.T) {
+			checkMessageCanceledCapacityWait(t, host)
+		})
+	}
+}
+
+func checkMessageCanceledCapacityWait(t *testing.T, host bool) {
 	f := newMessageTestFixture(t, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if host {
+		f.rc.exec.hostCtx = ctx
+	}
 	delivery := f.delivery(t, 1)
 	messageTestOK(t, f.writer.Send(99))
 	witness := &messageWaitWitness{Context: f.rc.Context(), waiting: make(chan struct{})}
@@ -420,7 +433,17 @@ func TestMessageCanceledCapacityWaitDoesNotConfirmOrPublish(t *testing.T) {
 		})
 	}()
 	messageTestWait(t, f.sourceRC.Context(), witness.waiting)
-	f.rc.Cancel()
+	wantInFlight := 1
+	if host {
+		// 仅宿主已取消，随后旧消息确认让出容量，提交前仍须核对宿主。
+		cancel()
+		old, err := f.output.Receive(f.sinkRC)
+		messageTestOK(t, err)
+		messageTestOK(t, old.Ack())
+		wantInFlight = 0
+	} else {
+		f.rc.Cancel()
+	}
 	select {
 	case err := <-result:
 		if !errors.Is(err, context.Canceled) {
@@ -432,7 +455,7 @@ func TestMessageCanceledCapacityWaitDoesNotConfirmOrPublish(t *testing.T) {
 	if got := f.input.Snapshot(); got.AckedThrough != 0 || got.InFlight != 1 || !delivery.active() {
 		t.Fatalf("cancellation confirmed or invalidated input: %+v", got)
 	}
-	if got := f.output.Snapshot(); got.LastSequence != 1 || got.InFlight != 1 {
+	if got := f.output.Snapshot(); got.LastSequence != 1 || got.InFlight != wantInFlight {
 		t.Fatalf("cancellation published tentative output: %+v", got)
 	}
 	if state, _ := f.rc.exec.slotOf(f.value.asRef()).snapshot(); state != slotPending {
@@ -908,29 +931,44 @@ func TestMessageCheckpointConfirmedCommitSurvivesCancellation(t *testing.T) {
 }
 
 func TestHostCancellationBeforeMessageConfirmation(t *testing.T) {
-	for _, result := range []error{nil, context.Canceled} {
-		t.Run(fmt.Sprint(result), func(t *testing.T) {
-			f := newMessageTestFixture(t, 1)
-			delivery := f.delivery(t, 1)
-			// 单独控制原始宿主域，模拟执行和节点尚未收到取消通知的窗口。
-			host, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			f.rc.exec.hostCtx = host
-			calls, failures, commits := 0, 0, 0
-			hooks := checkpointStreamTestHooks(new(checkpointProbe)).StreamHooks
-			hooks.FailMessage = func(context.Context, string) error { failures++; return nil }
-			hooks.Commit = func(context.Context, CheckpointMessageCommit) error { commits++; return nil }
-			messageTestCheckpoint(f, hooks)
-			err := HandleMessage(f.rc, delivery, func(*RunCtx, int) error {
-				calls++
-				cancel()
-				return result
-			}, WithMessageRetry(2, 0))
-			if !errors.Is(err, context.Canceled) || calls != 1 || failures != 0 || commits != 0 {
-				t.Fatalf("消息结果 %v，调用 %d 次，确认失败 %d 次，提交 %d 次", err, calls, failures, commits)
-			}
-			messageTestNoCommit(t, f)
-		})
+	for _, tc := range []struct {
+		name   string
+		result error
+		want   NodeFinishReason
+	}{
+		{"success", nil, NodeCanceled},
+		{"cancel", errors.Join(context.Canceled, context.DeadlineExceeded), NodeCanceled},
+		{"mixed", errors.Join(context.Canceled, errors.New("业务失败")), NodeFailed},
+	} {
+		for _, propagated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/propagated=%t", tc.name, propagated), func(t *testing.T) {
+				f := newMessageTestFixture(t, 1)
+				delivery := f.delivery(t, 1)
+				host, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				f.rc.exec.hostCtx = host
+				calls, failures, commits := 0, 0, 0
+				hooks := checkpointStreamTestHooks(new(checkpointProbe)).StreamHooks
+				hooks.FailMessage = func(context.Context, string) error { failures++; return nil }
+				hooks.Commit = func(context.Context, CheckpointMessageCommit) error { commits++; return nil }
+				messageTestCheckpoint(f, hooks)
+				err := HandleMessage(f.rc, delivery, func(*RunCtx, int) error {
+					calls++
+					cancel()
+					if propagated {
+						f.rc.exec.Cancel()
+					}
+					return tc.result
+				}, WithMessageRetry(2, 0))
+				if finishReason(err) != tc.want || (tc.result != nil && !errors.Is(err, tc.result)) {
+					t.Fatalf("消息结果 %v，原始错误 %v，预期状态 %s", err, tc.result, tc.want)
+				}
+				if calls != 1 || failures != 0 || commits != 0 {
+					t.Fatalf("调用 %d 次，确认失败 %d 次，提交 %d 次", calls, failures, commits)
+				}
+				messageTestNoCommit(t, f)
+			})
+		}
 	}
 }
 

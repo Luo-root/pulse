@@ -519,7 +519,10 @@ func (e *Execution) Wait() error {
 	}
 	e.streamWork.Wait()
 	// 空图或节点退出后才发生的取消也需要锁存。宿主上下文的方法必须在锁外调用。
-	canceled := e.cancellationResult(nil)
+	var hostErr error
+	if e.ctx.Err() == nil && e.hostCtx != nil {
+		hostErr = cancellationResult(e.hostCtx, nil)
+	}
 	e.mu.Lock()
 	if !e.done {
 		// 可靠工作已会合；树级可靠首错优先于先到的业务失败或取消，直接采用
@@ -528,8 +531,11 @@ func (e *Execution) Wait() error {
 		if failure := e.checkpointErr(); failure != nil {
 			e.err, e.errReason = failure, NodeFailed
 		} else if e.err == nil {
-			// 没有节点捕获的真实取消也属于本轮结果；先锁存，再标记结束。
-			e.err = canceled
+			// 宿主采样期间仍可能调用 Cancel。锁存前复核引擎自己的上下文。
+			e.err = cancellationResult(e.ctx, nil)
+			if e.err == nil {
+				e.err = hostErr
+			}
 			e.errReason = NodeCompleted
 			if e.err != nil {
 				e.errReason = NodeCanceled
