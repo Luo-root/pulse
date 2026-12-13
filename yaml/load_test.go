@@ -2,6 +2,7 @@ package yaml_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -9,9 +10,192 @@ import (
 	"testing"
 
 	"github.com/Luo-root/pulse"
+	"github.com/Luo-root/pulse/fault"
 	"github.com/Luo-root/pulse/flow"
 	pulseyaml "github.com/Luo-root/pulse/yaml"
 )
+
+// 同一宿主运行两份文档。结果通过计划枚举，只有业务体需要预先知道键的类型。
+func TestLoadRootOutputs(t *testing.T) {
+	reg := pulse.NewRegistry()
+	count := pulse.NewKey[int]("count")
+	optional := pulse.NewKey[int]("optional")
+	missing := pulse.NewKey[int]("missing")
+	topic := pulse.NewKey[string]("topic")
+	report := pulse.NewKey[string]("report")
+	private := pulse.NewKey[string]("private")
+	for _, key := range flow.Keys(count, optional, missing) {
+		flow.MustRegisterKey(reg, key)
+	}
+	for _, key := range flow.Keys(topic, report, private) {
+		flow.MustRegisterKey(reg, key)
+	}
+	reg.MustRegister("zero", func(rc *flow.RunCtx) error { return flow.Set(rc, count, 0) })
+	reg.MustRegister("echo", func(rc *flow.RunCtx) error {
+		s, err := flow.Get(rc, topic)
+		if err != nil {
+			return err
+		}
+		return flow.Set(rc, private, s)
+	})
+	opts := pulseyaml.LoadOptions{
+		GraphID: "host",
+		Graph: []flow.Option{func(g *flow.Graph) {
+			if err := g.DeclareInput(pulse.NewPort(optional)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		AllowedOutputs: []flow.Port{pulse.NewPort(count), pulse.NewPort(missing), pulse.NewPort(optional), pulse.NewPort(report)},
+	}
+	type result struct {
+		name  string
+		value any
+		state flow.SlotState
+	}
+	for _, tc := range []struct {
+		doc  string
+		want []result
+	}{
+		{`
+nodes: [{id: source, uses: zero, provides: [{name: count, type: int}, {name: missing, type: int}]}]
+outputs: [{name: optional, type: int}, {name: count, type: int}, {name: missing, type: int}]
+`, []result{{"optional", nil, flow.SlotStatePending}, {"count", 0, flow.SlotStateReady}, {"missing", nil, flow.SlotStateSkipped}}},
+		{`
+seeds: [{key: {name: topic, type: string}, from: {kind: external}}]
+graphs:
+  child:
+    nodes: [{id: echo, uses: echo, requires: [{name: topic, type: string}], provides: [{name: private, type: string}]}]
+nodes: [{id: mounted, graph: child, in: {topic: topic}, out: {private: report}}]
+outputs: [{name: report, type: string}]
+`, []result{{"report", "ok", flow.SlotStateReady}}},
+	} {
+		g, plan, err := pulseyaml.Load([]byte(tc.doc), reg, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		top, err := pulseyaml.Analyze([]byte(tc.doc), opts)
+		if err != nil || !reflect.DeepEqual(top.Graph.OutPorts, g.Topology().Graph.OutPorts) {
+			t.Fatalf("预览出口和真实出口应一致：%+v, %v", top, err)
+		}
+		in, err := plan.Inputs(func(pulseyaml.SeedFrom) (any, error) { return "ok", nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := g.NewExecution(t.Context(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		ports := plan.Outputs()
+		if len(ports) != len(tc.want) {
+			t.Fatalf("出口数量不符：%+v", ports)
+		}
+		ports[0] = flow.Port{} // 调用方修改副本不能影响后续读取。
+		for i, port := range plan.Outputs() {
+			value, state, err := port.Read(e)
+			if got := (result{port.Name(), value, state}); err != nil || got != tc.want[i] {
+				t.Fatalf("输出 %d 得到 %+v, %v，预期 %+v", i, got, err, tc.want[i])
+			}
+		}
+		if _, _, err := pulse.NewPort(private).Read(e); !errors.Is(err, fault.ErrUndeclared) {
+			t.Fatalf("内部键不应可读：%v", err)
+		}
+	}
+}
+
+func TestRootOutputPreflight(t *testing.T) {
+	reg := pulse.NewRegistry()
+	value := pulse.NewKey[int]("value")
+	stream := pulse.NewKey[flow.Stream[int]]("stream")
+	native := pulse.NewKey[chan int]("native")
+	flow.MustRegisterKey(reg, value)
+	flow.MustRegisterKey(reg, stream)
+	flow.MustRegisterKey(reg, native)
+	reg.MustRegister("noop", func(*flow.RunCtx) error { t.Error("装配时不应运行节点"); return nil })
+	const prefix = `
+graphs:
+  child:
+    nodes: [{id: noop, uses: noop, provides: [{name: value, type: int}]}]
+nodes: [{id: sub, graph: child, out: {value: value}}]
+outputs: `
+	allowed := []flow.Port{pulse.NewPort(value), pulse.NewPort(stream), pulse.NewPort(native)}
+	for i, outputs := range []string{"[null]", "[{name: value, type: int}, null]"} {
+		doc := []byte(prefix + outputs)
+		opts := pulseyaml.LoadOptions{GraphID: "check", AllowedOutputs: allowed}
+		_, previewErr := pulseyaml.Analyze(doc, opts)
+		_, _, loadErr := pulseyaml.Load(doc, reg, opts)
+		for _, err := range []error{previewErr, loadErr} {
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("outputs[%d]", i)) {
+				t.Fatalf("空出口应指向原下标 %d，实际为 %v", i, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		outputs string
+		allow   []flow.Port
+		preview bool
+	}{
+		{"default", "[{name: value, type: int}]", nil, true},
+		{"different-type", "[{name: value, type: int}]", []flow.Port{pulse.NewPort(pulse.NewKey[string]("value"))}, true},
+		{"duplicate", "[{name: value, type: int}, {name: value, type: int}]", allowed, false},
+		{"missing-tag", "[{name: value}]", allowed, false},
+		{"conflicting-tag", "[{name: value, type: string}]", allowed, false},
+		{"stream", `[{name: stream, type: "pulse.Stream[int]"}]`, allowed, true},
+		{"native", "[{name: native, type: chan int}]", allowed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := []byte(prefix + tc.outputs)
+			opts := pulseyaml.LoadOptions{GraphID: "check", AllowedOutputs: tc.allow, ObserverFor: func(string) flow.Observer {
+				t.Error("校验失败前不应创建观察者")
+				return nil
+			}}
+			top, err := pulseyaml.Analyze(doc, opts)
+			if (err == nil) != tc.preview || (top != nil) != tc.preview {
+				t.Fatalf("静态预览结果异常：%+v, %v", top, err)
+			}
+			g, plan, err := pulseyaml.Load(doc, reg, opts)
+			if err == nil || g != nil || plan != nil || !strings.Contains(err.Error(), "outputs[") {
+				t.Fatalf("装配应拒绝出口：%v %v %v", g, plan, err)
+			}
+			if (tc.name == "default" || tc.name == "different-type") && !errors.Is(err, fault.ErrUndeclared) {
+				t.Fatalf("未授权时须保留 ErrUndeclared：%v", err)
+			}
+		})
+	}
+}
+
+// 根图在 Load 后仍可补齐来源，缺失时预览与校验都应诊断问题。
+func TestRootOutputSource(t *testing.T) {
+	doc := []byte("nodes: [{id: n, uses: noop}]\noutputs: [{name: result, type: int}]")
+	reg := pulse.NewRegistry()
+	key := pulse.NewKey[int]("result")
+	flow.MustRegisterKey(reg, key)
+	reg.MustRegister("noop", func(*flow.RunCtx) error { return nil })
+	opts := pulseyaml.LoadOptions{GraphID: "source", AllowedOutputs: []flow.Port{pulse.NewPort(key)}}
+	top, err := pulseyaml.Analyze(doc, opts)
+	if err != nil || len(top.Problems) != 1 || !strings.Contains(top.Problems[0].Error(), "result") {
+		t.Fatalf("缺失来源的预览：%v %v", top, err)
+	}
+	g, _, err := pulseyaml.Load(doc, reg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Validate().Err(); err == nil || err.Error() != top.Problems[0].Error() {
+		t.Fatalf("缺失来源的校验：%v", err)
+	}
+	if err := g.DeclareInput(pulse.NewPort(key)); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Validate().Err(); err != nil {
+		t.Fatalf("补齐透传入口后应能校验：%v", err)
+	}
+}
 
 func TestLoadLinearThreeNodes(t *testing.T) {
 	in := pulse.NewKey[string]("demo.user_input")

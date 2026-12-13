@@ -409,7 +409,9 @@ type Option = engine.Option func(*Graph)
 func Out[T any](child Key[T], parent Key[T]) SubBind
 func OutRef(child KeyRef, parent KeyRef) SubBind
 type Port = engine.Port struct (comparable=true)
+    func (Port) IsStream() bool
     func (Port) Name() string
+    func (Port) Read(e *Execution) (value any, state SlotState, err error)
     func (Port) String() string
 func PortRef(ref KeyRef) Port
 func Produce[T any](g *Graph, id string, description string, out Key[<-chan T], fn func(rc *RunCtx, send func(T) error) error, opts ...StreamOption) error
@@ -632,6 +634,7 @@ type Document struct (comparable=false)
     field Seeds []SeedSpec `yaml:"seeds"`
     field Nodes []NodeSpec `yaml:"nodes"`
     field Observer string `yaml:"observer"`
+    field Outputs []KeySpec `yaml:"outputs,omitempty"`
 type GraphSpec struct (comparable=false)
     field Description string `yaml:"description"`
     field Seeds []SeedSpec `yaml:"seeds"`
@@ -646,6 +649,7 @@ type LoadOptions struct (comparable=false)
     field Graph []github.com/Luo-root/pulse/flow.Option
     field MaxRunning int
     field ObserverFor func(path string) github.com/Luo-root/pulse/flow.Observer
+    field AllowedOutputs []github.com/Luo-root/pulse/flow.Port
 type NodeSpec struct (comparable=false)
     field ID string `yaml:"id"`
     field Description string `yaml:"description"`
@@ -669,6 +673,7 @@ type SeedFrom struct (comparable=true)
 type SeedPlan struct (comparable=false)
     field Entries []SeedPlanEntry
     func (*SeedPlan) Inputs(resolve func(SeedFrom) (any, error)) (github.com/Luo-root/pulse/flow.Inputs, error)
+    func (*SeedPlan) Outputs() []github.com/Luo-root/pulse/flow.Port
 type SeedPlanEntry struct (comparable=true)
     field Name string
     field Type string

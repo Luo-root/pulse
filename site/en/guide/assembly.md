@@ -27,6 +27,7 @@ description: Assemble a reusable summary step
 seeds:
   - key: {name: topic, type: string}
     from: {kind: literal, value: Pulse}
+outputs: [{name: report, type: string}]
 graphs:
   summarize:
     description: Add a prefix
@@ -80,11 +81,9 @@ func run() error {
 	}
 	g, plan, err := yaml.Load([]byte(document), reg, yaml.LoadOptions{
 		GraphID: "yaml-demo", MaxRunning: 2,
+		AllowedOutputs: []flow.Port{pulse.NewPort(report)},
 	})
 	if err != nil {
-		return err
-	}
-	if err := g.DeclareOutput(pulse.NewPort(report)); err != nil {
 		return err
 	}
 	if err := g.Validate().Err(); err != nil {
@@ -105,11 +104,13 @@ func run() error {
 	if err := e.Wait(); err != nil {
 		return err
 	}
-	value, state, err := flow.ReadOutput(e, report)
-	if err != nil {
-		return err
+	for _, port := range plan.Outputs() {
+		value, state, err := port.Read(e)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s=%v state=%s\n", port.Name(), value, state)
 	}
-	fmt.Printf("report=%s state=%s\n", value, state)
 	return nil
 }
 
@@ -137,7 +138,9 @@ Expected output:
 report=about Pulse state=ready
 ```
 
-Load resolves registry entries and assembles definitions; it runs no body and reads no external input. `plan.Inputs` resolves root inputs. Child literals become mount-site Fix bindings. The host adds a root output before Validate, then controls this run through NewExecution/Start/Wait.
+`Load` resolves registry entries and assembles the definition. `plan.Inputs` resolves root inputs. Child literals become mount-site Fix bindings. `outputs` requests the `report` outlet and the host authorizes a port of the same name and type through `AllowedOutputs`. All requested outlets are denied by default. `Analyze` previews declarations and labels. `Load` verifies permissions and actual types.
+
+`plan.Outputs()` lists authorized ordinary outlets in document order. After `Wait` succeeds, use `port.Read(e)` and check the error before interpreting `ready`, `skipped` or `pending`. The host can manage separate outlets by calling `DeclareOutput` before `Validate` and reading them with `flow.ReadOutput`. Host readers of managed streams register with `SubscribeStream` before `Start`. [Input and output contract](./inputs-outputs.md)
 
 ## Document fields
 
@@ -148,6 +151,7 @@ Load resolves registry entries and assembles definitions; it runs no body and re
 | `seeds[].key` | `{name, type}`, matched against the registry |
 | `seeds[].from` | kind is literal, env, file, or context; an omitted kind means literal |
 | `seeds[].skip` | true declares normal absence; from is not resolved for that entry |
+| `outputs[]` | Root `{name, type}` entries for authorized ordinary results. Duplicate names fail |
 | `nodes[].id` / `description` | Node identity and description |
 | `nodes[].uses` | Registered business function name |
 | `nodes[].requires` / `provides` | Factory-node key declarations |

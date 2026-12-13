@@ -2,7 +2,7 @@
 
 # yaml
 
-`github.com/Luo-root/pulse/yaml` 将 YAML 文档装配为可重复运行的 `flow.Graph` 和一次运行的输入计划 `SeedPlan`，也提供不依赖宿主注册表的静态分析。本页是 API、字段和装配契约参考；逐步教程见[声明式装图指南](https://luo-root.github.io/pulse/guide/assembly)。
+`github.com/Luo-root/pulse/yaml` 将 YAML 文档装配为可重复运行的 `flow.Graph`，通过 `SeedPlan` 准备每次运行的输入并列出文档获准的出口，也提供独立于宿主注册表的静态分析。 [声明式装图指南](https://luo-root.github.io/pulse/guide/assembly)
 
 拓扑由 YAML 声明，宿主登记的具名工厂只提供节点执行体 `flow.RunFunc`，不返回 Node，不决定接线。本包提供 YAML 入口，没有单独的 JSON 入口。
 
@@ -97,6 +97,7 @@ YAML 解码器将列表解为通用容器，Inputs 再按登记类型转换为 `
 | `LoadFile(path, reg, opts)` | 与 Load 相同 | 先读取 YAML 文件，再按 Load 规则装配 |
 | `Analyze(data, opts)` | `(*flow.Topology, error)` | 无宿主 Registry，检查文档并查看静态结构 |
 | `plan.Inputs(resolve)` | `(flow.Inputs, error)` | 在每轮执行前获取本轮输入 |
+| `plan.Outputs()` | `[]flow.Port` | 按文档顺序列出获准的根图出口，返回独立副本 |
 
 Load 要求非 nil Registry；GraphID 对 Load 和 Analyze 都必填。Load 不创建 Execution，不执行工厂或切面，也不解析顶层外部 seed。失败时返回 `nil, nil, err`，调用方应先检查错误再使用产物。根 seed 与节点产出同一键的来源冲突，会在校验树阶段拒绝，先于真图的 ObserverFor 构造。
 
@@ -120,6 +121,7 @@ Load 不提前判定根层的全部静态问题，例如根层缺来源和依赖
 | `Graph` | 根图的 `[]flow.Option` | 用于 `flow.WithObserver`、`flow.WithAspects` 等，子图通过有效执行环境继承 |
 | `MaxRunning` | 整棵声明树共享的运行节点额度 | 建议只在这里配置；默认不限，挂载节点自身不占额度 |
 | `ObserverFor` | `func(path string) flow.Observer` | 为子图挂载点选择独立观察者；不需要不同出口时可省略 |
+| `AllowedOutputs` | `[]flow.Port` | 宿主允许文档导出的普通端口，按名称和真实 Go 类型匹配。默认拒绝全部请求 |
 
 `MaxRunning > 0` 会覆盖 Graph 中已有的 WithMaxRunning；`MaxRunning <= 0` 不覆盖它。因 int 零值无法区分“未配置”和“明确写 0”，要采用默认不限，应避免在 Graph 中另外配置 WithMaxRunning。
 
@@ -176,6 +178,7 @@ Load 与 Analyze 都只接受一份 YAML 文档；用 `---` 追加第二份（�
 | `description` | 字符串 | 根图的人类可读说明，进入 Topology / Snapshot，不影响运行语义 |
 | `nodes` | NodeSpec 列表 | 根图至少一个节点 |
 | `seeds` | SeedSpec 列表 | 根图输入声明和 SeedPlan 条目，按文档顺序保留 |
+| `outputs` | `[{name, type}, ...]` | 根图普通出口，同名重复报错。子图出口使用挂载点的 `out` |
 | `graphs` | 名字 → GraphSpec | 文档内可复用子图的扁平表 |
 | `graphs.<name>.description` | 字符串 | 每处装配出的子图说明 |
 | `graphs.<name>.nodes` | NodeSpec 列表 | 每张子图至少一个节点 |
@@ -201,7 +204,13 @@ GraphSpec 不再包含自己的 graphs 表；嵌套通过引用顶层 graphs 中
 
 每个节点必须在 uses 与 graph 中选择一个。子图节点至少有一条 in 或 out 绑定。requires / provides 可显式写 `[]`，便于显示没有输入或输出。
 
-当前语法没有顶层输出端口字段，也没有 `fix:` 字段。`provides` 声明节点可写的键。宿主需要读取结果时，应在执行前调用 `DeclareOutput` 声明出口，并保留 `Execution` 句柄读取结果。 [ReadOutput 示例](../flow/examples_test.go)
+### 根图结果
+
+`provides` 声明节点可写的键。根层 `outputs: [{name: report, type: string}]` 请求把 `report` 作为宿主结果。宿主将 `pulse.NewPort(report)` 放入 `LoadOptions.AllowedOutputs`。`Load` 从注册表解析每个请求，拒绝未授权端口（`fault.ErrUndeclared`）、重复键、声明为受管流或原生 channel 的端口。任何一项失败都在创建子图观察者之前返回。仅列入允许范围的键需经文档请求才会被声明。
+
+`Analyze` 按文档显示请求的端口与标签，实际授权和 Go 类型检查由 `Load` 完成。根出口可来自节点、子图 `out` 或同名入口透传。缺少来源时检查 `Topology.Problems`，补齐后再调用 `Validate` 或 `Start`。
+
+成功完成 `e.Wait()` 后，遍历 `plan.Outputs()`，每个端口的 `port.Read(e)` 返回 `(any, flow.SlotState, error)`。先检查错误，再判断 `ready`（含零值与合法的 nil）、`skipped` 或 `pending`（可选透传未供值）。提前读取报错，执行失败或取消时返回原始原因。宿主也可自行调用 `DeclareOutput` 和 `flow.ReadOutput`，这些额外端口由宿主管理。受管流由宿主在 `Start` 前调用 `SubscribeStream` 订阅。 [类型化读取示例](../flow/examples_test.go)
 
 ### timeout 与 retry
 
@@ -371,7 +380,7 @@ nodes:
 | Load 成功，Run 仍报缺来源或缺输入？ | Load 留给根层后续装配和本轮供值；检查入口声明、Inputs 和根层 Topology.Problems |
 | YAML 的 observer 为什么没有效果？ | 这是提示字段；根观察者用 LoadOptions.Graph，子图独立出口用 ObserverFor |
 | 子图需要读取文件怎么办？ | 根层 resolver 读文件得到类型正确的值，再通过 in 传入 |
-| 怎么声明宿主输出？ | 在 Go 中 DeclareOutput，并通过 Execution + ReadOutput 读取；provides 不是宿主端口 |
+| 怎么声明宿主输出？ | 配置 `outputs` 并在 `AllowedOutputs` 授权，或在 Go 中调用 `DeclareOutput`。见[根图结果](#根图结果) |
 | skip 会令整轮失败吗？ | 正常 skip 是到达，无失败错误；真实错误保持失败身份 |
 
 ## 相关资料

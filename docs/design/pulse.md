@@ -54,8 +54,10 @@
 | 节点现在处于什么状态 | `Execution.Snapshot` | 分层取样的状态和最新子执行，采样期间其他节点可能推进 |
 | 节点还在等什么 | 启用 `WithExecWaitTracking` 后读取 `Snapshot.Waits` | 每份执行按单次等待登记和解除，快照复制当前记录。共用端点的操作可以属于执行，业务内部阻塞由宿主观测 |
 | 哪条边正在等待 | `Topology.Mermaid` 配合 `WithMermaidSnapshot` | 按图 ID、挂载路径和节点 ID 叠加运行状态 |
-| 最终输出是什么 | `flow.ReadOutput` | `Wait` 完成后读取本次执行的同名同类型声明出口。先检查错误，再判断槽状态 |
+| 最终输出是什么 | `flow.ReadOutput`、`flow.Port.Read` | `Wait` 完成后读取本次执行的同名同类型声明出口。先检查错误，再判断槽状态 |
 | 如何记录多个运行 | `flow.Observer`、`observe.NewRecordObserver` | `Site` 区分图、执行和挂载位置。切面事件补充重试和超时信息 |
+
+YAML 的根图 `outputs` 表达文档请求，`LoadOptions.AllowedOutputs` 表达宿主允许的端口范围。装配器把请求解析为带真实类型的端口，逐项核对权限，再把整批交给 `DeclareOutput`。`Analyze` 预览声明与接线，实际授权发生在 `Load`。`SeedPlan.Outputs` 只复制获准的端口列表，结果仍属于各自的执行。动态端口与泛型键共用一次读取的权限、终态和槽位判断。 [装配指南](../../site/guide/assembly.md)
 
 观察者消费生命周期事件。节点完成回调报告该节点的终态，可靠结果由提交钩子的确认决定。观察者异常由引擎隔离。记录的属性、错误文本及自定义输出可能携带业务信息，宿主可在 Sink 处按需裁剪。异步 Sink 的刷新、关闭和丢弃计数见[观测包](../../observe/README.md)。
 

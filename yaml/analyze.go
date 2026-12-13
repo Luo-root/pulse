@@ -13,7 +13,8 @@ import (
 // GraphID 必填；Graph / MaxRunning 先按 Load 的规则应用。Analyze 与 Load 共用
 // 解码、接线、子图装配及不依赖真实键类型的静态判据；这部分根层问题保留在
 // Topology.Problems，子图和装配错误仍返回 error。它不创建执行、不运行工厂或切面，
-// 不取外部 seed 的值，也不调用 ObserverFor 或观察回调。
+// 不取外部 seed 的值，也不调用 ObserverFor 或观察回调。预览包含文档请求的根图出口，
+// 宿主的 AllowedOutputs 授权与实际流类型由 Load 检查。
 //
 // Type 是文档内的类型标签：同名键的标签必须一致，in/out 两端有已知标签时也必须一致。
 // 标签沿包括宿主 Sub 在内的非固定绑定传播，宿主内部键按挂载点区分；
@@ -37,8 +38,13 @@ func Analyze(data []byte, opts LoadOptions) (*flow.Topology, error) {
 	}
 	// Load 的真图装配仍可复用，但分析不为任何挂载点建观察出口。
 	opts.ObserverFor = nil
-	inspect := func(top *flow.Topology, spec GraphSpec) error {
-		return newAnalysisTypes(types).connect(top, &spec, doc.Graphs)
+	// 占位图仅预览请求的接口，按文档重建一份独立的 any 端口表。
+	opts.AllowedOutputs = make([]flow.Port, len(doc.Outputs))
+	for i, spec := range doc.Outputs {
+		opts.AllowedOutputs[i] = pulse.NewPort(pulse.NewKey[any](spec.Name))
+	}
+	inspect := func(top *flow.Topology, spec GraphSpec, outputs []KeySpec) error {
+		return newAnalysisTypes(types).connect(top, &spec, doc.Graphs, outputs)
 	}
 	g, _, err := loadDocument(doc, reg, opts, newAnalysisRoot, inspect)
 	if err != nil {
@@ -47,7 +53,7 @@ func Analyze(data []byte, opts LoadOptions) (*flow.Topology, error) {
 	top := g.Topology()
 	root := GraphSpec{Seeds: doc.Seeds, Nodes: doc.Nodes}
 	scoped := newAnalysisTypes(types)
-	if err := scoped.connect(top, &root, doc.Graphs); err != nil {
+	if err := scoped.connect(top, &root, doc.Graphs, doc.Outputs); err != nil {
 		return nil, err
 	}
 	scoped.restore(top)
@@ -223,6 +229,11 @@ func prepareAnalysis(doc *Document) (*flow.Registry, *analysisTypes, error) {
 	if err := collect(root, ""); err != nil {
 		return nil, nil, err
 	}
+	for i, output := range doc.Outputs {
+		if err := types.declare(output); err != nil {
+			return nil, nil, fmt.Errorf("pulse/yaml: outputs[%d]: %w", i, err)
+		}
+	}
 	for _, name := range sortedNames(doc.Graphs) {
 		if err := collect(doc.Graphs[name], name); err != nil {
 			return nil, nil, err
@@ -296,6 +307,9 @@ func prepareAnalysis(doc *Document) (*flow.Registry, *analysisTypes, error) {
 		return nil, nil, err
 	}
 	doc.Seeds, doc.Nodes = root.Seeds, root.Nodes
+	for i := range doc.Outputs {
+		doc.Outputs[i].Type = placeholderTag
+	}
 	for _, name := range sortedNames(doc.Graphs) {
 		spec, err := normalize(doc.Graphs[name])
 		if err != nil {
@@ -308,7 +322,7 @@ func prepareAnalysis(doc *Document) (*flow.Registry, *analysisTypes, error) {
 
 // connect 把文档声明接到实际所在层，再让整树的非固定绑定共用同一套标签等式。
 // spec 为 nil 的层来自宿主，只经显式绑定取得标签，不能按同名键套用文档标签。
-func (t *analysisTypes) connect(top *flow.Topology, spec *GraphSpec, graphs map[string]GraphSpec) error {
+func (t *analysisTypes) connect(top *flow.Topology, spec *GraphSpec, graphs map[string]GraphSpec, outputs []KeySpec) error {
 	yamlChildren := make(map[string]string)
 	if spec != nil {
 		link := func(name string) error {
@@ -330,6 +344,11 @@ func (t *analysisTypes) connect(top *flow.Topology, spec *GraphSpec, graphs map[
 		}
 		for _, s := range spec.Seeds {
 			if err := link(s.Key.Name); err != nil {
+				return err
+			}
+		}
+		for _, output := range outputs {
+			if err := link(output.Name); err != nil {
 				return err
 			}
 		}
@@ -372,7 +391,7 @@ func (t *analysisTypes) connect(top *flow.Topology, spec *GraphSpec, graphs map[
 			s := graphs[name]
 			childSpec = &s
 		}
-		if err := t.connect(n.Sub, childSpec, graphs); err != nil {
+		if err := t.connect(n.Sub, childSpec, graphs, nil); err != nil {
 			return err
 		}
 	}

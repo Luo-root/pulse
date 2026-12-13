@@ -2,7 +2,7 @@
 
 # yaml
 
-`github.com/Luo-root/pulse/yaml` assembles YAML into a reusable `flow.Graph` and a run-input plan, `SeedPlan`. It also offers static analysis without a host registry. This page references APIs, fields and assembly contracts. For a step-by-step tutorial, see the [declarative assembly guide](https://luo-root.github.io/pulse/en/guide/assembly).
+`github.com/Luo-root/pulse/yaml` assembles YAML into a reusable `flow.Graph`. Its `SeedPlan` prepares each run's inputs and lists the document's authorized outlets. Static analysis works independently of the host registry. [Declarative assembly guide](https://luo-root.github.io/pulse/en/guide/assembly)
 
 YAML declares the topology. Host-registered named factories supply only a node's `flow.RunFunc`; they do not return a Node or decide its wiring. This package provides YAML entry points, with no separate JSON entry point.
 
@@ -97,6 +97,7 @@ The YAML decoder produces a generic list, which Inputs converts to the registere
 | `LoadFile(path, reg, opts)` | Same as Load | Read a YAML file, then assemble under Load's rules |
 | `Analyze(data, opts)` | `(*flow.Topology, error)` | Inspect the document and static structure without a host Registry |
 | `plan.Inputs(resolve)` | `(flow.Inputs, error)` | Obtain this run's inputs before each execution |
+| `plan.Outputs()` | `[]flow.Port` | Get a copy of the authorized root outlets in document order |
 
 Load requires a non-nil Registry. GraphID is required by both Load and Analyze. Load creates no Execution, runs no factories or aspects, and resolves no root-level external seeds. On failure it returns `nil, nil, err`; check the error before using either result. A root seed conflicting with a node's output is rejected in the check tree, before the real tree constructs ObserverFor instances.
 
@@ -120,6 +121,7 @@ Each SeedPlan.Inputs call creates an independent input table, allowing execution
 | `Graph` | Root `[]flow.Option` | For options such as `flow.WithObserver` and `flow.WithAspects`. Children inherit the effective execution environment |
 | `MaxRunning` | Shared running-node quota for the declaration tree | Prefer configuring the quota here; defaults to unlimited, and mount nodes consume no quota themselves |
 | `ObserverFor` | `func(path string) flow.Observer` | Selects separate observers at child mount sites; omit when destinations need not differ |
+| `AllowedOutputs` | `[]flow.Port` | Ordinary ports the host allows a document to export. Matches by name and actual Go type. Defaults to denying all requests |
 
 A positive MaxRunning overrides WithMaxRunning in Graph. MaxRunning <= 0 does not override it. An int zero cannot distinguish an unspecified option from an explicit 0; for the default unlimited tree, avoid separately setting WithMaxRunning in Graph.
 
@@ -176,6 +178,7 @@ Numeric values for `version` and `retry.attempts` at every node level must be YA
 | `description` | String | Human-readable root description in Topology / Snapshot; no execution semantics |
 | `nodes` | NodeSpec list | At least one root node |
 | `seeds` | SeedSpec list | Root inlet declarations and SeedPlan entries, retaining document order |
+| `outputs` | `[{name, type}, ...]` | Ordinary root outlets. Duplicate names fail. Child outlets use `out` on the mount |
 | `graphs` | Name → GraphSpec | Flat document-wide table of reusable child graphs |
 | `graphs.<name>.description` | String | Description of each assembled child instance |
 | `graphs.<name>.nodes` | NodeSpec list | At least one node per child graph |
@@ -201,7 +204,13 @@ GraphSpec has no further graphs table. Nesting references names in the top-level
 
 Every node must choose exactly one of uses and graph. A graph node needs at least one in or out bind. Explicit [] for requires / provides makes an empty input or output set visible.
 
-The current syntax has no top-level output-port field or `fix:` field. `provides` declares the keys a node may write. To read a host result, declare the outlet with `DeclareOutput` before execution and retain the `Execution` handle. [ReadOutput example](../flow/examples_test.go)
+### Root results
+
+`provides` declares keys a node may write. At the root, `outputs: [{name: report, type: string}]` requests `report` as a host result. The host includes `pulse.NewPort(report)` in `LoadOptions.AllowedOutputs`. `Load` resolves each requested key through the registry and rejects unauthorized ports (`fault.ErrUndeclared`), duplicates, managed stream ports and native channel ports. These checks precede construction of child observers. Only ports requested by the document are declared from the allowed set.
+
+`Analyze` previews the requested ports and type labels. `Load` checks host permission and actual Go types. A root outlet can come from a node, a child `out` binding or a same-name pass-through inlet. Check `Topology.Problems` for missing sources and supply them before `Validate` or `Start`.
+
+After `e.Wait()` succeeds, iterate over `plan.Outputs()`. Each `port.Read(e)` returns `(any, flow.SlotState, error)`. Check the error before interpreting `ready` (including zero values and a valid nil), `skipped` or `pending` (an unfed optional pass-through). Early reads fail. Execution failures and cancellations preserve their causes. The host can also manage additional ports through `DeclareOutput` and `flow.ReadOutput`. Subscribe to managed streams with `SubscribeStream` before `Start`. [Typed read example](../flow/examples_test.go)
 
 ### timeout and retry
 
@@ -371,7 +380,7 @@ Each whole-child retry attempt receives a new child Execution. Failed-attempt ou
 | Load succeeds, but Run reports a missing source or input? | Load allows later root assembly and per-run input supply; check inlet declarations, Inputs and root Topology.Problems |
 | Why does YAML observer have no effect? | It is a hint; configure the root observer with LoadOptions.Graph and separate child sinks with ObserverFor |
 | How can a child read an external file? | Resolve a correctly typed root value, then pass it with in |
-| How do I declare a host output? | Use Go DeclareOutput and read through Execution + ReadOutput; provides is not a host port |
+| How do I declare a host output? | Request `outputs` with `AllowedOutputs` permission or use `DeclareOutput` in Go. See [root results](#root-results) |
 | Does skip fail the whole run? | Normal skip is an arrival without a failure error; real errors retain their failure identity |
 
 ## Related documentation

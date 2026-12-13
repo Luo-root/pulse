@@ -169,6 +169,8 @@ The rule applies to attribute keys and string values, source, host, error, trace
 
 ## Migrate YAML and recovery integrations
 
+`yaml.Document` adds `Outputs` and `yaml.LoadOptions` adds `AllowedOutputs`. Switch positional Go literals for these structs to named fields, for example `yaml.LoadOptions{GraphID: "report"}`. Existing documents can continue to use host-declared outlets. Upgrade the loader and configure allowed ports before adopting root `outputs`. Older loaders reject unknown fields. To roll back, restore the previous documents and manual declarations first. [Assembly example](../guide/assembly.md)
+
 YAML Load returns a definition and SeedPlan, with no execution context in assembly options. Resolve plan.Inputs for each run, then supply ctx and Inputs to execution. Complete added root declarations before Validate.
 
 Analyze takes YAML bytes and LoadOptions without Registry. Its types are document labels; Load and Inputs still verify actual types and values. Install observers and per-run configuration through definition or Execution entries. Declaration preview does not execute those callbacks.

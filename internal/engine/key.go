@@ -169,6 +169,9 @@ func PortRef(ref KeyRef) Port { return Port{ref: ref} }
 // Name 是这条端口声明的键名（与 `Key.Name()` 同一个名字）。
 func (p Port) Name() string { return p.ref.name }
 
+// IsStream 报告端口的声明类型是否为受管流或原生 channel。
+func (p Port) IsStream() bool { return isLiveStreamType(p.ref.typ) }
+
 // String 是给人看的写法（与 `Key` 的 `String()` 同形）。
 func (p Port) String() string { return p.ref.String() }
 
