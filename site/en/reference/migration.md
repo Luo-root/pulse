@@ -167,7 +167,13 @@ Timeout cancels its inner context at expiry and waits for the body to exit. Code
 
 The rule applies to attribute keys and string values, source, host, error, trace, and host renderers using these primitives. Corresponding fragments from the built-in LineSink and AppendTextValue / AppendAttrs / AppendAttrsExcept remain byte-identical. Text-log parsers and fixed-output assertions should update expectations for these inputs and decode quoted fields as Go string literals.
 
+## Check log delivery
+
+`NewLineSink` and `NewAsyncSink` skip `nil` options. If `Error()` panics, the built-in line and slog sinks report the error type. Check `LineSink.Err()` or the flush result after a short write or writer panic. Write progress may be unknown, so the sink discards the failed batch. `AsyncSink.Dropped()` counts panics in the inner write as well.
+
 ## Migrate YAML and recovery integrations
+
+Update generators to remove null items in `seeds`, `nodes`, `requires`, `provides`, and `outputs`. Nested business data can contain `null`. Check `fault.ErrDuplicateSource` when a parent input conflicts with a child producer or fixed input. Prefer `LoadOptions.MaxRunning`. Positive values override the `Graph` option. Other values retain it. These behavior changes require a minor release during 0.x.
 
 `yaml.Document` adds `Outputs` and `yaml.LoadOptions` adds `AllowedOutputs`. Switch positional Go literals for these structs to named fields, for example `yaml.LoadOptions{GraphID: "report"}`. Existing documents can continue to use host-declared outlets. Upgrade the loader and configure allowed ports before adopting root `outputs`. Older loaders reject unknown fields. To roll back, restore the previous documents and manual declarations first. [Assembly example](../guide/assembly.md)
 

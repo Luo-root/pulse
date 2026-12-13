@@ -70,7 +70,7 @@ func run() (err error) {
 
 A successful run emits `pulse.graph_started`, `pulse.node_wait_finished`, `pulse.node_run_finished` and `pulse.graph_finished`. Timestamps, durations and execution identities come from the actual run and may change each time.
 
-`g.Run` creates an Execution, calls Start and calls Wait, so the graph-finished callback has completed before it returns. LineSink buffers 32 KiB by default; the last batch may not reach that threshold. Call `Flush()` and check its result after producers stop writing, before closing the underlying writer or exiting the process. Add `observe.WithImmediate()` at construction for each line to be visible immediately; still check the final `Flush()`.
+After a successful start, `g.Run` calls `Wait` and the graph-finished callback completes before `g.Run` returns. `LineSink` buffers 32 KiB by default. The last batch may fall below that threshold. Call `Flush()` and check its result after producers stop writing, before closing the underlying writer or exiting the process. `observe.WithImmediate()` calls the writer once per line. Still check the final `Flush()`.
 
 ## Configuration and identity
 
@@ -195,7 +195,7 @@ A zero duration can mean no timing was observed or that the clock lacked enough 
 | `e.Snapshot()` | Where is this run now? | Independent of Observer; emits no events and contains no business values |
 | `MemorySink.Snapshot()` | Which records has the sink collected? | A shallow copy of the record slice, not an execution-state snapshot |
 
-Execution state changes before callbacks, so a callback can read `e.Snapshot()`. Its Graph.Execution / Graph.Path match the callback Site and Record attribution. A waiting node with pending inputs is waiting for those inputs. If all inputs have arrived, or there are no inputs, it awaits an opportunity to enter Run; this alone does not prove it is waiting for a concurrency quota.
+Execution state changes before callbacks, so a callback can read `e.Snapshot()`. Its Graph.Execution / Graph.Path match the callback Site and Record attribution. With `flow.WithExecWaitTracking()`, `Snapshot.Waits` lists the reasons and targets of waits visible to the engine at this execution level. A `waiting` node may need input or a concurrency slot. A `running` node can also be waiting for managed stream capacity.
 
 Snapshot samples the definition, node state and slots separately; it is not an atomic view of one instant. Child is the live child Execution from the latest created attempt, retained after failure or cancellation. Calling Child.Snapshot samples another instant. The graph becomes terminal during Wait finalization; Start alone leaves it running.
 
@@ -210,6 +210,8 @@ Use `g.Topology().Mermaid(flow.WithMermaidSnapshot(e.Snapshot()))` to overlay cu
 | `&MemorySink{}` | Assertions, demonstrations and event collection | Read with Len / Snapshot; records remain in memory |
 | `MultiSink{sink1, sink2}` | Sending one record to multiple sinks | Invokes members in order, skipping nil. A member panic leaves later members eligible to receive the record. The host flushes or closes leaf sinks separately |
 | `NewAsyncSink(inner, opts...)` | Moving slower sink writes to one background worker | Check Flush(ctx) / Close(ctx), and inspect Dropped |
+
+`NewLineSink` and `NewAsyncSink` apply options in order and skip `nil` entries. If `Record.Err.Error()` panics, the default `LineSink` layout and `SlogSink` still emit the record. The error field reports only the error type and formatting failure, such as `<*app.ReadError: Error panicked>`. `Record.Err` retains the original error.
 
 Sink requires only one method:
 
@@ -240,7 +242,9 @@ Reference ownership follows these rules:
 
 The default layout emits timestamp, status, duration with units, event, source, attributes, host, error and trace, in that order. Status width is a minimum, with no truncation. Attributes retain insertion order, and text values are quoted when needed. Color follows errors and duration, without inferring business meaning from free-form status text. Default rendering reuses its buffer and does not pass through slog. Allocation in a custom renderer depends on its implementation.
 
-A nil writer, invalid buffer size or nil renderer is a construction-time programming error and panics. LineSink serializes writer calls, so the writer needs no additional concurrency support for this Sink. Err and Flush return the first write error. Failed batches are cleared to prevent unbounded accumulation. Flush writes the buffer; it does not close the underlying writer.
+`NewLineSink` panics for a `nil` writer or an invalid buffer size. `WithRenderer(nil)` panics immediately when creating the option. `LineSink` serializes writer calls. `Flush()` writes the buffer, and the host owns closing the writer.
+
+`Err()` and any `Flush()` that returns normally report the first write error. A short write preserves the writer's error or records `io.ErrShortWrite` if the writer returned `nil`. If the writer panics, `LineSink` records `observe: LineSink writer panicked` under the same first-error rule and propagates the original panic. The writer may already have written part or all of the batch. Subsequent writes start a new batch without replaying the failed one.
 
 ## AsyncSink reference
 
@@ -251,7 +255,7 @@ A nil writer, invalid buffer size or nil renderer is a construction-time program
 | `WithCapacity(n)` | Preallocated bounded queue; defaults to 1024 records, n must be greater than 0 |
 | Default full-queue policy | Blocks the producer, retaining backpressure |
 | `DropOnFull()` | Drops new records when full and counts them in Dropped |
-| `Dropped()` | Combined count of undelivered records: queue overflow, writes after closure, blocked writers awakened by Close, remaining records after a close timeout, and inner.Write panics |
+| `Dropped()` | Counts drops on a full queue, writes after closure, blocked writers awakened by Close, queued records left after close cancellation or timeout, and records that trigger an `inner.Write` panic |
 
 NewAsyncSink panics for a nil inner sink or invalid capacity. One worker invokes inner.Write in FIFO order and serializes inner flushing and error inspection. AsyncSink does not concurrently invoke Write / Flush / Err on its inner sink.
 
@@ -277,7 +281,9 @@ The context also bounds waiting for inner Flush / Err, but cannot forcibly inter
 | inner.Write panic | Recovered; the record counts as Dropped and the worker continues |
 | inner.Flush / Err panic | Returns the fixed error `observe: AsyncSink inner Flush/Err panicked`, without formatting the panic payload |
 
-A Flush / Err panic does not count records already handed to inner.Write as Dropped. If the panic payload is an error, Unwrap preserves it for errors.Is / errors.As. The fixed Error text does not call payload.Error, so reporting remains safe even if that method panics. The worker can still process later records.
+An `inner.Flush` or `inner.Err` panic leaves `Dropped()` unchanged. If the panic value is an `error`, the returned error preserves it through `Unwrap()` for `errors.Is` / `errors.As`. The fixed message avoids calling its `Error()` method.
+
+When `AsyncSink` directly wraps `LineSink`, `WithImmediate()` or reaching the buffer threshold calls the writer during `inner.Write`. A writer panic here increments `Dropped()` by one, even if the writer already wrote the line. If the writer panics during an inner flush triggered by `Flush(ctx)` or `Close(ctx)`, that flush returns the fixed error in the table. In both cases, `LineSink.Err()` reports the first write error.
 
 Explicitly check Flush or Close on shutdown; the queue does not survive process exit. Use Close when the worker must stop.
 

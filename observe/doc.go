@@ -12,23 +12,31 @@
 //
 // # 三个概念
 //
-//   - **Record** 是观测信封：通用字段 + Attrs 开放段。业务维度一律经
-//     Attrs 进入，**不扩具名字段**——具名字段只服务于所有记录共有的事实。
+//   - [Record] 用通用字段记录事件，业务属性放在 [Attrs] 中。
 //
-//   - **Sink** 是出口。默认 **LineSink**——一行一条的人读文本（列式版式、
-//     属性插入序、只在终端上色），自带 32 KiB 缓冲、零分配、不经 slog。
+//   - [Sink] 是宿主选择的出口。[LineSink] 的默认版式每条记录输出一行，
+//     按插入序写出属性，仅在终端上色。默认缓冲 32 KiB，常规渲染热路径零分配。
 //
-//   - **Observer 适配**承接五条生命周期回调与可选切面事实；引擎不认识 Sink。
+//   - [NewRecordObserver] 将五种生命周期回调和可选的切面事件转换成记录。
 //
-//     sink := observe.NewLineSink(os.Stdout) // 关闭前必须 Flush()
-//     obs, err := observe.NewRecordObserver(observe.ObserveConfig{
-//     Sink: sink, HostID: "host-1", TraceID: observe.NewTraceID(),
-//     })
-//     g, _ := pulse.New("demo", "演示图", flow.WithObserver(obs))
-//     // ... 装图、Seed、Run
+// # 为一次执行安装观察者
 //
-// 需要接宿主既有 logger、或要 JSON 喂采集器时换 SlogSink（同一批字段、
-// 同一顺序，只是给机器读）。
+//	func run(ctx context.Context, g *flow.Graph, inputs flow.Inputs) error {
+//		sink := observe.NewLineSink(os.Stdout)
+//		obs, err := observe.NewRecordObserver(observe.ObserveConfig{
+//			Sink: sink, HostID: "host-1", TraceID: observe.NewTraceID(),
+//		})
+//		if err != nil {
+//			return err
+//		}
+//		err = g.Run(ctx, inputs, flow.WithExecObserver(obs))
+//		return errors.Join(err, sink.Flush())
+//	}
+//
+// 需要接宿主既有 logger 或输出 JSON 时可选 [SlogSink]。它和 [LineSink] 的
+// 默认版式在错误的 Error 方法 panic 时保留记录，用错误类型和失败标记替代错误正文。
+// [LineSink.Err] 可查首个写错误。使用 [AsyncSink] 时还应检查刷新或关闭结果和
+// [AsyncSink.Dropped]。writer 可能在写出内容后 panic，计数无法推断实际丢失的行数。
 //
 // # 宿主自带出口
 //
@@ -74,10 +82,8 @@
 //
 // # 隐私边界
 //
-// Record 无 map[string]any 逃生舱：Attrs 的写入面只有泛型 Set（标量约束
-// ~string|~int64|~float64|~bool），prompt、附件字节、密钥、思维链无法通过
-// 字段进入。注意边界：Err 是调用方传入的 error——适配层不得把上游原始错误体
-// 直接塞入 Err，应传已分类的摘要。
+// Attrs 只接受标量，字符串和 Record.Err 的错误正文仍可能包含敏感内容。
+// 宿主应在写入前处理这些内容，或通过自定义 Sink 过滤后再输出。
 //
 // 设计全貌见 docs/design/pulse.md。
 package observe

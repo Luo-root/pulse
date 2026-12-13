@@ -107,7 +107,7 @@ type AsyncSink struct {
 	dropped atomic.Uint64
 }
 
-// NewAsyncSink 把 inner 包装成异步出口。inner 为 nil 或容量非法一律 panic
+// NewAsyncSink 把 inner 包装成异步出口，忽略 nil 选项。inner 为 nil 或容量非法一律 panic
 // （编程错误，构造期暴露）。队列按容量**预分配**（约 capacity × sizeof(Record)
 // 的常驻内存，例如 1024 ≈ 200KB；请按真实突发量选容量）。
 func NewAsyncSink(inner Sink, opts ...AsyncOption) *AsyncSink {
@@ -116,7 +116,9 @@ func NewAsyncSink(inner Sink, opts ...AsyncOption) *AsyncSink {
 	}
 	o := asyncOpts{capacity: defaultAsyncCapacity}
 	for _, opt := range opts {
-		opt(&o)
+		if opt != nil {
+			opt(&o)
+		}
 	}
 	if o.capacity <= 0 {
 		panic("observe: AsyncSink capacity must be > 0")
@@ -344,7 +346,7 @@ func (s *AsyncSink) finishCloseLocked(err error) {
 	close(s.closeDone)
 }
 
-// Dropped 返回未送达记录数（合一计数，口径见 AsyncSink 类型注释）。
+// Dropped 合计被丢弃的记录和 inner.Write 的 panic 次数。写出内容后也可能发生 panic。
 func (s *AsyncSink) Dropped() uint64 { return s.dropped.Load() }
 
 // worker 是 inner 的唯一调用方：按 FIFO 写入，在刷新快照边界暂停消费。

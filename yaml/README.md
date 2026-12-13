@@ -14,7 +14,7 @@
 
 ## 完整示例
 
-以下程序内嵌一份可用 YAML，登记一个 `[]string` 输入键和一个统计工厂。它不需要文件、环境变量或外部服务，正常输出 `count=3`。登记、Load、Inputs 和 Run 的错误都显式检查。
+节点将输入 `21` 加倍，宿主在执行完成后读取结果。YAML 声明输入、节点接线和出口，Go 代码登记键与执行函数，并用 `AllowedOutputs` 授权导出 `output`。 [Go 入门示例](../site/guide/quickstart.md)
 
 ```go
 package main
@@ -31,18 +31,15 @@ import (
 
 const document = `
 version: 1
-description: Count a literal list
 seeds:
-  - key: {name: items, type: "[]string"}
-    from: {kind: literal, value: [alpha, beta, gamma]}
+  - key: {name: input, type: int}
+    from: {value: 21}
 nodes:
-  - id: count
-    description: Print the number of items
-    uses: demo.count
-    requires: [{name: items, type: "[]string"}]
-    provides: []
-    timeout: 2s
-    retry: {attempts: 3, delay: 10ms}
+  - id: double
+    uses: demo.double
+    requires: [{name: input, type: int}]
+    provides: [{name: output, type: int}]
+outputs: [{name: output, type: int}]
 `
 
 func main() {
@@ -52,26 +49,27 @@ func main() {
 }
 
 func run() error {
-	items := pulse.NewKey[[]string]("items")
+	input := pulse.NewKey[int]("input")
+	output := pulse.NewKey[int]("output")
 	reg := pulse.NewRegistry()
-	if err := flow.RegisterKey(reg, items); err != nil {
-		return err
+	for _, key := range flow.Keys(input, output) {
+		if err := flow.RegisterKey(reg, key); err != nil {
+			return err
+		}
 	}
-	if err := reg.Register("demo.count", func(rc *flow.RunCtx) error {
-		values, err := flow.Get(rc, items)
+	if err := reg.Register("demo.double", func(rc *flow.RunCtx) error {
+		value, err := flow.Get(rc, input)
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Printf("count=%d\n", len(values)); err != nil {
-			return err
-		}
-		return nil
+		return flow.Set(rc, output, value*2)
 	}); err != nil {
 		return err
 	}
 
 	g, plan, err := pulseyaml.Load([]byte(document), reg, pulseyaml.LoadOptions{
-		GraphID: "demo",
+		GraphID:        "double",
+		AllowedOutputs: []flow.Port{pulse.NewPort(output)},
 	})
 	if err != nil {
 		return err
@@ -80,14 +78,31 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := g.Run(context.Background(), in); err != nil {
+	e, err := g.NewExecution(context.Background(), in)
+	if err != nil {
 		return err
+	}
+	defer e.Cancel()
+	if err := e.Start(); err != nil {
+		return err
+	}
+	if err := e.Wait(); err != nil {
+		return err
+	}
+	for _, port := range plan.Outputs() {
+		value, state, err := port.Read(e)
+		if err != nil {
+			return err
+		}
+		fmt.Println(value, state)
 	}
 	return nil
 }
 ```
 
-YAML 解码器将列表解为通用容器，Inputs 再按登记类型转换为 `[]string`。这是字面量形状对齐，不需要 resolver。
+程序输出 `42 ready`。`plan.Inputs(nil)` 直接使用文档里的字面量。`plan.Outputs()` 按文档顺序列出获准的普通出口，`Wait` 成功后即可读取每个出口的值和状态。
+
+只关心执行是否成功时，可以用 `return g.Run(context.Background(), in)` 简写从 `NewExecution` 到 `Wait` 的流程。
 
 ## API 与装配阶段
 
@@ -119,11 +134,11 @@ Load 不提前判定根层的全部静态问题，例如根层缺来源和依赖
 |---|---|---|
 | `GraphID` | 根图定义身份 | 必填；每轮的执行身份另由引擎生成 |
 | `Graph` | 根图的 `[]flow.Option` | 用于 `flow.WithObserver`、`flow.WithAspects` 等，子图通过有效执行环境继承 |
-| `MaxRunning` | 整棵声明树共享的运行节点额度 | 建议只在这里配置；默认不限，挂载节点自身不占额度 |
+| `MaxRunning` | 整棵声明树共享的运行节点额度 | 挂载节点自身不占额度 |
 | `ObserverFor` | `func(path string) flow.Observer` | 为子图挂载点选择独立观察者；不需要不同出口时可省略 |
 | `AllowedOutputs` | `[]flow.Port` | 宿主允许文档导出的普通端口，按名称和真实 Go 类型匹配。默认拒绝全部请求 |
 
-`MaxRunning > 0` 会覆盖 Graph 中已有的 WithMaxRunning；`MaxRunning <= 0` 不覆盖它。因 int 零值无法区分“未配置”和“明确写 0”，要采用默认不限，应避免在 Graph 中另外配置 WithMaxRunning。
+建议只用 `LoadOptions.MaxRunning` 配置并发额度。正值覆盖 `Graph` 中的 `flow.WithMaxRunning`，零值和负值沿用 `Graph` 的设置。两处都省略时并发不限。
 
 ObserverFor 在真图装配时对每个子图挂载点调用一次，路径如 `step`、`outer/inner`。根图观察者通过 Graph 配置，不通过此回调。返回 nil 表示该处继承父执行的观察者。只装不跑的校验树及 Analyze 都不调用 ObserverFor，也不产生观察事件。继承的观察者仍能从每条回调的 Site.Path 区分层级。
 
@@ -167,6 +182,8 @@ LoadOptions 没有 context 字段。图定义不持有生命周期；执行的 c
 以下字段对应当前的 [Document / NodeSpec / SeedSpec](load.go) 和 [GraphSpec](subgraph.go)。节点声明顺序不决定执行顺序，数据依赖决定何时进入 Run。
 
 Load 与 Analyze 都只接受一份 YAML 文档；用 `---` 追加第二份（包括空文档）会报错。尾随空白、注释和单份文档的结束标记可以保留。配置结构中的未知字段也会报错，例如把 `timeout` 写成 `timeuot`、把 `retry.attempts` 写成 `attmpts`，避免重要设置静默失效。`from.kind` 的自定义值与 `from.value` 内的任意业务字段仍由宿主解释，不受配置字段白名单限制。
+
+根图和所有模板（含未引用模板）的 `nodes`、`seeds`、`requires`、`provides` 及根图 `outputs` 都会拒绝列表中的 `null`，错误指向原始下标，如 `graphs.child.nodes[1].requires[0]`。整个可选列表写成 `null` 等同于省略。`from.value` 内的业务数据可以包含空项。
 
 `version` 与各层节点的 `retry.attempts` 填写数值时，只接受本机 Go `int` 范围内的 YAML 整数标量；小数、整数形浮点（如 `1.0`、`2e0`）、数字字符串及越界数值都报错，不会截断。省略或 `null` 沿用未设置语义；version 的 0 / 1 与 attempts <= 0 的默认规则不变。此限制不作用于业务 `from.value`，其数值仍按下方的字面量形状对齐规则处理。
 
@@ -349,7 +366,7 @@ nodes:
 | 子图 `seeds` skip | 转为挂载点的 FixSkip 绑定；from 忽略 |
 | 同一 child 同时出现在 in 和 out | 透传：父值直接作为该子出口值，不要求内部有人读取或产出 |
 
-两端键都必须登记，真实类型必须匹配。非透传的 in 子键必须被子图要求，非透传的 out 子键必须由子图提供。in 的子键不能同时被子图内部提供，也不能已经在该子图 seeds 中声明；否则一条输入具有两个来源。透传同样不能有内部提供者。
+两端键都必须登记且真实类型匹配。子图应读取 `in` 绑定的键，直接通过同名 `out` 透传时可以省去内部读者。若子图内部节点或固定 `seeds` 已提供同一键，`Load` 和 `Analyze` 都会拒绝这条 `in` 绑定，无论子图内部是否有读者。可用 `errors.Is(err, fault.ErrDuplicateSource)` 判断该冲突。
 
 子图非 skip seed 只允许 literal 或省略 kind，env / file / context 等在装配期拒绝。需要外部值时，应在根 SeedPlan 中解析，再通过 in 传入。子图重复 seed、未知引用、空 nodes、无效绑定与引用环都在装配期报告；引用环会给出具体路径，嵌套本身不设固定深度上限。
 
@@ -357,7 +374,7 @@ nodes:
 
 同一张 spec 的接口由每一处 in / out / seeds 分别确定。两处引用中只有一处接入某输入时，另一处仍算缺来源，诊断指向缺少接线的挂载路径。检查不会把两处输入合并后替缺少的一处放行。
 
-每处子图的来源、声明出口和依赖等静态问题使用核心 Validate / Start 的判据。因此 out 声明但无人产出的子出口在 Load 时拒绝，无须等运行后才发现没有到达。
+每处子图的来源、出口和依赖检查复用引擎的静态判据。`out` 的值可以来自内部节点、同名 `in` 或子图固定 `seeds`。缺少来源时，`Load` 与 `Analyze` 在装配阶段报告对应的挂载路径。
 
 所有 graphs 声明都会检查。没有任何引用的 spec 缺少挂载接口：未解决的 Requires 可能是未来的 in 输入，因此不判缺来源。已知 literal / skip seed 仍是真实外部来源；同键再有节点 Provides 时，Load 与 Analyze 都以 `ErrDuplicateSource` 拒绝。空节点、重复 id、已知来源冲突、引用与依赖环等仍检查，Load 还检查其工厂登记和实际类型。模板中的具体嵌套引用仍按其接线检查。
 

@@ -1,10 +1,26 @@
 package observe
 
 import (
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 )
+
+// recordErrorText 供两个内置文本出口共用。业务错误的 Error 方法可能 panic，
+// 此时只报告错误类型，保留整条记录，避免再次格式化错误或 panic 值。
+func recordErrorText(err error) (text string) {
+	returned := false
+	defer func() {
+		if !returned {
+			_ = recover()
+			text = fmt.Sprintf("<%T: Error panicked>", err)
+		}
+	}()
+	text = err.Error()
+	returned = true
+	return text
+}
 
 // SlogSink 把记录写为 slog 结构化日志（默认 stderr）——给机器读的出口：
 // 接宿主既有 logger、要 JSON、或要喂采集器时用它。
@@ -56,7 +72,7 @@ func (s SlogSink) Write(r Record) {
 		attrs = append(attrs, "host_id", r.HostID)
 	}
 	if r.Err != nil {
-		attrs = append(attrs, "error", r.Err.Error())
+		attrs = append(attrs, "error", recordErrorText(r.Err))
 	}
 	if r.TraceID != "" {
 		attrs = append(attrs, "trace_id", r.TraceID)

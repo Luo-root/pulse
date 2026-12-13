@@ -167,7 +167,13 @@ Timeout 在到期后取消内层并等待体退出。原来依赖“时限到达
 
 这条规则同时用于属性键与字符串值、source、host、error、trace，以及调用这些原语的宿主渲染器。内置 LineSink 与 AppendTextValue / AppendAttrs / AppendAttrsExcept 的相应片段保持逐字节一致。解析文本日志或比较固定输出的调用方，应更新包含这些输入的预期值，并按 Go 字符串字面量解码带引号的字段。
 
+## 核对日志写入结果
+
+`NewLineSink` 和 `NewAsyncSink` 忽略 `nil` 选项。业务错误的 `Error()` 触发 panic 时，内置行日志与 slog 出口用错误类型代替原文。Writer 短写或 panic 后，检查 `LineSink.Err()` 或刷新结果。写入进度可能未知，失败批次不会自动重发。`AsyncSink.Dropped()` 包含内层写入 panic 的次数。
+
 ## 迁移 YAML 与恢复集成
+
+升级生成器时，移除 `seeds`、`nodes`、`requires`、`provides` 和 `outputs` 列表中的空项。业务值内部可以包含 `null`。子图内部生产或固定输入与父图输入冲突时，检查 `fault.ErrDuplicateSource`。并发额度建议只填 `LoadOptions.MaxRunning`，正值覆盖 `Graph` 选项，其他值沿用该选项。以上行为变化按 0.x 次版本交付。
 
 `yaml.Document` 新增 `Outputs`，`yaml.LoadOptions` 新增 `AllowedOutputs`。按位置构造这两种结构体的 Go 代码需要改用具名字段，例如 `yaml.LoadOptions{GraphID: "report"}`。旧文档可以继续由宿主手动声明出口。采用根层 `outputs` 前先升级加载器并配置宿主允许的端口，旧加载器会拒绝未知字段。回退时先恢复原配置与手动声明。 [装配示例](../guide/assembly.md)
 

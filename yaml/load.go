@@ -160,26 +160,12 @@ type LoadOptions struct {
 	// GraphID 是**根图**的身份（必填，空串 Load 报错）——观测记录靠它区分「运行的是
 	// 哪张图」。**一次运行**的身份由引擎给（`Execution.ID()`），同一张图跑两次靠它分开。
 	GraphID string
-	// Graph 是**根图**的选项（WithObserver / WithAspects / WithMaxRunning…）。
-	// 子图**不再拿这批**——三个图级选项都靠**继承**往下走（观察者、名额、图级切面），
-	// 所以「挂在这里的观察者会到每一层」这件事仍然成立，只是走的是继承而不是逐层声明。
-	//
-	// 之所以不再逐层传：`Option` 是不透明闭包，没法挑着传；而逐层再声明一遍会把
-	// **图级切面**叠成每层一份（两层两份、三层三份，见 flow.WithAspects）。
-	//
-	// **别在这里放 flow.WithMaxRunning**：额度只走下面的 MaxRunning 字段——两个都
-	// 写时按 MaxRunning 那段写的规则合（`>0` 才压过这一份，`<=0` 不动它）。
+	// Graph 配置根图。子图通过继承获得观察者、并发额度和图级切面，
+	// 避免在每一层重复应用同一组切面。并发额度建议只用 MaxRunning 配置。
 	Graph []flow.Option
-	// MaxRunning 是**整棵声明树**的并发额度（<=0 = 无限，默认）：根图拿它建名额，
-	// 子图在运行期**继承同一份**（引擎的默认继承，挂子图那一步自己不吃名额），
-	// 所以这里写的是「整棵树同时最多几个节点在干活」，不是「每层各几个」。
-	//
-	// 与 `Graph` 里可能写的 `WithMaxRunning` 的关系（**只在 `>0` 时**它才拼在那批的
-	// 最后、压过那一份）：`int` 的零值分不出「没写」与「写了 0」，所以
-	// `MaxRunning: 0`（含默认）**不会**把 `Graph` 里那份改回「不限」——想让整棵声明树
-	// 不限，就别在 `Graph` 里放 `WithMaxRunning`。七档组合由包内用例
-	// `TestLoadOptionsQuotaPrecedence` 钉住；推荐把额度只写在 `MaxRunning` 上，
-	// `Graph` 留给观察者与切面。
+	// MaxRunning 限制整棵声明树同时运行的业务节点数。挂载节点自身不占额度。
+	// 正值覆盖 Graph 中的 flow.WithMaxRunning，零值和负值沿用 Graph 的设置。
+	// 两处都省略时并发不限。
 	MaxRunning int
 	// ObserverFor 可选地为不同子图挂载点选择不同观察者或记录出口。
 	// 默认继承父图观察者即可：引擎的每条回调已带 Site.Path，同一个观察者
@@ -248,32 +234,59 @@ func (*configInteger) UnmarshalYAML(n *goyaml.Node) error {
 	return nil
 }
 
-// decodeDocument 是 Load / Analyze 共用的解码与文档级检查，顺序与 Load 一致。
-func decodeDocument(data []byte, opts LoadOptions) (Document, error) {
-	// 先检查整数标量和根出口的空项；别名与 merge 仍由同一个 YAML 解码器处理。
-	// 不遍历 seeds.from.value，那里即使有同名字段，也仍是任意业务数据。
-	type integerNode struct {
-		Retry *struct {
+// yaml.v3 解码到结构体切片时会丢掉 null。预检用指针保留原下标，
+// 只检查声明列表，seeds.from.value 中的同名字段仍是任意业务数据。
+type preflightGraph struct {
+	Seeds []*struct{} `yaml:"seeds"`
+	Nodes []*struct {
+		Requires []*struct{} `yaml:"requires"`
+		Provides []*struct{} `yaml:"provides"`
+		Retry    *struct {
 			Attempts configInteger `yaml:"attempts"`
 		} `yaml:"retry"`
+	} `yaml:"nodes"`
+}
+
+func (g preflightGraph) checkDeclarations(prefix string) error {
+	if i := slices.Index(g.Seeds, nil); i >= 0 {
+		return fmt.Errorf("pulse/yaml: decode: %sseeds[%d]: expected a seed specification, got null", prefix, i)
 	}
-	type integerGraph struct {
-		Nodes []integerNode `yaml:"nodes"`
+	for i, node := range g.Nodes {
+		if node == nil {
+			return fmt.Errorf("pulse/yaml: decode: %snodes[%d]: expected a node specification, got null", prefix, i)
+		}
+		if j := slices.Index(node.Requires, nil); j >= 0 {
+			return fmt.Errorf("pulse/yaml: decode: %snodes[%d].requires[%d]: expected a key specification, got null", prefix, i, j)
+		}
+		if j := slices.Index(node.Provides, nil); j >= 0 {
+			return fmt.Errorf("pulse/yaml: decode: %snodes[%d].provides[%d]: expected a key specification, got null", prefix, i, j)
+		}
 	}
+	return nil
+}
+
+// decodeDocument 是 Load / Analyze 共用的解码与文档级检查，顺序与 Load 一致。
+func decodeDocument(data []byte, opts LoadOptions) (Document, error) {
+	// 先检查整数标量和结构列表的空项，别名与 merge 由同一个 YAML 解码器处理。
 	var preflight struct {
-		Version configInteger           `yaml:"version"`
-		Graphs  map[string]integerGraph `yaml:"graphs"`
-		Nodes   []integerNode           `yaml:"nodes"`
-		Outputs []*struct{}             `yaml:"outputs"`
+		Version configInteger             `yaml:"version"`
+		Graphs  map[string]preflightGraph `yaml:"graphs"`
+		Root    preflightGraph            `yaml:",inline"`
+		Outputs []*struct{}               `yaml:"outputs"`
 	}
 	decoder := goyaml.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(&preflight); err != nil && err != io.EOF {
 		return Document{}, fmt.Errorf("pulse/yaml: decode: %w", err)
 	}
-	// 直接解码到 []KeySpec 时 yaml.v3 会丢掉 null，使后续项的下标错位。
-	for i, output := range preflight.Outputs {
-		if output == nil {
-			return Document{}, fmt.Errorf("pulse/yaml: outputs[%d]: expected a key specification, got null", i)
+	if i := slices.Index(preflight.Outputs, nil); i >= 0 {
+		return Document{}, fmt.Errorf("pulse/yaml: outputs[%d]: expected a key specification, got null", i)
+	}
+	if err := preflight.Root.checkDeclarations(""); err != nil {
+		return Document{}, err
+	}
+	for _, name := range sortedMapKeys(preflight.Graphs) {
+		if err := preflight.Graphs[name].checkDeclarations("graphs." + name + "."); err != nil {
+			return Document{}, err
 		}
 	}
 
@@ -384,8 +397,12 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 		return nil, nil, err
 	}
 	// 根 seed 的来源声明也先对账：与节点产出冲突时，不能先调用真图的 ObserverFor。
-	// 这里只声明端口，不取值，也不扩大成根图的完整 Validate。
-	if err := declareRootPorts(checkRoot, doc.Seeds, reg, outputs); err != nil {
+	// 校验图和真图共用解析好的端口。业务值由宿主在每次运行前用 SeedPlan.Inputs 准备。
+	inputs, err := resolveSeedPorts(doc.Seeds, reg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("pulse/yaml: seeds: %w", err)
+	}
+	if err := declareRootPorts(checkRoot, inputs, outputs); err != nil {
 		return nil, nil, err
 	}
 	checkTop := checkRoot.Topology()
@@ -408,7 +425,7 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 	//
 	// 只借用已经应用的默认声明，不重放可能 Add / Sub 的根 Option：宿主结构不属于模板，
 	// 但额度与图级切面仍参与流检查。Analyze 的校验根已归一为 any，仍不证明真实流约束。
-	for _, name := range sortedNames(doc.Graphs) {
+	for _, name := range sortedMapKeys(doc.Graphs) {
 		if referenced[name] {
 			continue
 		}
@@ -426,7 +443,11 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 		}
 		// seed 已明确是外部来源，即使没有挂载点，也不能与节点产出同一条键。
 		// 声明进校验图，让核心判来源冲突；未知来源仍由 declareSpecInputs 补成可能的入口。
-		if err := declareSeedInputs(g, spec.Seeds, reg); err != nil {
+		seedPorts, err := resolveSeedPorts(spec.Seeds, reg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("pulse/yaml: graph %q seeds: %w", name, err)
+		}
+		if err := g.DeclareInput(seedPorts...); err != nil {
 			return nil, nil, fmt.Errorf("pulse/yaml: graph %q seeds: %w", name, err)
 		}
 		ports, unknown, err := a.declareSpecInputs(g, name)
@@ -451,14 +472,9 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 		}
 	}
 
-	// 宿主的 seeds 也在装图之前对完账：这条检查会失败，而它原来排在根图
-	// 后面——失败返回 `nil, nil, err` 时，那张刚建好的根图就没人认领了
-	// （同一份坏文档反复加载 = 每次都留下一张）。
+	// 计划保留原始声明顺序和类型记号，Inputs 在取值前按原下标诊断重复声明。
 	plan := &SeedPlan{reg: reg, outputs: outputs}
-	for i, s := range doc.Seeds {
-		if _, err := reg.ResolveKey(s.Key.Name, s.Key.Type); err != nil {
-			return nil, nil, fmt.Errorf("pulse/yaml: seeds[%d]: %w", i, err)
-		}
+	for _, s := range doc.Seeds {
 		plan.Entries = append(plan.Entries, SeedPlanEntry{
 			Name: s.Key.Name,
 			Type: s.Key.Type,
@@ -489,14 +505,14 @@ func loadDocument(doc Document, reg *flow.Registry, opts LoadOptions, newRoot fu
 	// 而「声明归端口、值归运行输入」之后不声明就成了「没人提供、也不是入口」。
 	// 声明之后：`Validate()` 分得清「宿主忘了喂」与「没人会写它」，
 	// `NewExecution` 也能在启动前把「这一次没喂」当场报出来。
-	if err := declareRootPorts(g, doc.Seeds, reg, outputs); err != nil {
+	if err := declareRootPorts(g, inputs, outputs); err != nil {
 		return nil, nil, err
 	}
 	return g, plan, nil
 }
 
-func declareRootPorts(g *flow.Graph, seeds []SeedSpec, reg *flow.Registry, outputs []flow.Port) error {
-	if err := declareSeedInputs(g, seeds, reg); err != nil {
+func declareRootPorts(g *flow.Graph, inputs, outputs []flow.Port) error {
+	if err := g.DeclareInput(inputs...); err != nil {
 		return fmt.Errorf("pulse/yaml: seeds: %w", err)
 	}
 	if err := g.DeclareOutput(outputs...); err != nil {
@@ -505,23 +521,17 @@ func declareRootPorts(g *flow.Graph, seeds []SeedSpec, reg *flow.Registry, outpu
 	return nil
 }
 
-// declareSeedInputs 把 `seeds:` 里那几条键声明成**这一层的入口**。
-//
-// 根层与未引用模板的校验图用它（见 Load）；已引用子图的对应物是 `declarePorts` 里那段
-// （子图自己 seeds 的键也是它的入口，值来自挂载点上的 `Fix` 绑定）。
-func declareSeedInputs(g *flow.Graph, seeds []SeedSpec, reg *flow.Registry) error {
-	if len(seeds) == 0 {
-		return nil
-	}
+// resolveSeedPorts 按调用方给出的顺序解析本层入口，根图和子图使用同一套注册表判据。
+func resolveSeedPorts(seeds []SeedSpec, reg *flow.Registry) ([]flow.Port, error) {
 	ports := make([]flow.Port, 0, len(seeds))
 	for _, s := range seeds {
 		ref, err := reg.ResolveKey(s.Key.Name, s.Key.Type)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		ports = append(ports, flow.PortRef(ref))
 	}
-	return g.DeclareInput(ports...)
+	return ports, nil
 }
 
 // at 给一条装图期报错标出「这是哪张 spec 里的」：根层为空串（不写），子图写
