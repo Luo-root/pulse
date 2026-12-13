@@ -154,8 +154,6 @@ func TestDocsExampleScanIncludesCIGuideButNotGeneratedDocs(test *testing.T) {
 		"site/en/packages/yaml/index.md",
 		"site/packages/flow/index.md",
 		"site/en/packages/fault/index.md",
-		"site/packages/core/flow/index.md",
-		"site/en/packages/core/errors/index.md",
 		"site/node_modules/example/README.md",
 	} {
 		path := filepath.Join(root, relative)
@@ -191,8 +189,8 @@ func TestDocsExampleGateNegativeControls(t *testing.T) {
 	}{
 		// —— 正例：描述位确实给得出 string ——
 		{name: "字符串字面量", doc: `pulse.New("demo", "演示图")`},
-		{name: "flow 别名的构造函数", doc: `flow.New("demo", "演示图")`},
-		{name: "flow 别名的旧构造函数", doc: `flow.New(ctx, "demo")`, want: "ctx 已经不在这里了"},
+		{name: "图构造器属于根包", doc: `flow.New("demo", "演示图")`, want: "pulse.New"},
+		{name: "节点构造器属于根包", doc: `flow.NewNode(id, desc, nil, nil, run)`, want: "pulse.NewNode"},
 		{name: "裸字符串字面量", doc: "pulse.New(\"demo\", `演示图`)"},
 		{name: "变量", doc: `pulse.New("demo", desc)`},
 		{name: "选项跟在描述之后", doc: `pulse.New("demo", "演示图", flow.WithMaxRunning(4))`},
@@ -251,7 +249,7 @@ func TestDocsExampleGateNegativeControls(t *testing.T) {
 		{name: "受管广播旧形状变参", doc: `flow.TeeStream(g, "tee", in, outs, opts...)`, want: "description 位"},
 		{name: "受管生产描述不能是 nil", doc: `flow.ProduceStream(g, "source", nil, out, fn)`, want: "description 位"},
 		{name: "受管消费描述不能是选项", doc: `flow.ConsumeStream(g, "sink", flow.WithBuffer(1), in, fn)`, want: "description 位"},
-		{name: "受管广播描述不能是切片", doc: `flow.TeeStream(g, "tee", []pulse.Key[int]{}, in, outs)`, want: "description 位"},
+		{name: "受管广播描述不能是切片", doc: `flow.TeeStream(g, "tee", []flow.Key[int]{}, in, outs)`, want: "description 位"},
 		{name: "受管裸省略", doc: `flow.TeeStream(g, "tee", ...)`, count: -1, elided: 1},
 		{name: "受管长名字", doc: `myProduceStream(g, "source", out, fn)`, count: -1},
 		{name: "非 Pulse 的同名受管糖", doc: `other.ConsumeStream(g, "sink", in, fn)`, count: -1},
@@ -453,6 +451,8 @@ func docExampleFindings(path, text string) (findings []string, checked, elided, 
 			minimum = n
 		}
 		switch {
+		case strings.HasPrefix(frag, "flow.New"):
+			findings = append(findings, fmt.Sprintf("%s:%d：使用根包构造器 pulse.%s：%s", path, line, call, oneLine(frag)))
 		case len(args) < minimum:
 			findings = append(findings, fmt.Sprintf(
 				"%s:%d：%s 只给了 %d 个实参（当前签名要求至少 %d 个，第 %d 个是 description）"+

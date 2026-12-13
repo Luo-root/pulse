@@ -54,9 +54,9 @@ flowchart LR
 
 ## 维护公开契约
 
-1. 在类型定义处改实现和注释，在所属包补充相应行为测试。公开方法的签名及说明从定义处同步。运行 `go generate .` 更新 `flow` 与兼容包。
+1. 在类型定义处改实现和注释，在所属包补充相应行为测试。运行 `go generate .` 将引擎中的公开声明、方法签名及说明同步到 `flow/api.go`。
 2. 使用 `go doc ./flow Graph` 按类型查阅方法。Go 对别名的单方法查询有限制，完整索引也可在 [API 清单](../../testdata/api.golden) 中检索。
-3. 运行 `go run ./scripts/genfacade.go -check` 和 `go run ./scripts/checkapi.go`。前者检查转发及文档同步，后者读取编译器导出数据并核对旧入口。只有经过评审的公开变化才运行 `go run ./scripts/checkapi.go -update`，逐项检查清单差异。
-4. 从[仓外调用测试](../../tests/flow_facade_test.go)检查旧代码可组合性，运行 `go test -race -count=1 ./...`。修改包说明时同步中英文 README，站点构建从它们生成参考页。
+3. 运行 `go run ./scripts/genfacade.go -check` 和 `go run ./scripts/checkapi.go`。前者检查生成结果，后者从编译器读取导出数据，检查根包只公开五个构造器，并逐项核对所有公开包的 API。只有经过评审的公开变化才运行 `go run ./scripts/checkapi.go -update`，逐项检查清单差异。
+4. 从[仓外调用测试](../../tests/flow_facade_test.go)检查图装配、受管流、错误匹配、观测与 YAML 的组合用法，运行 `go test -race -count=1 ./...`。修改包说明时同步中英文 README，站点构建从它们生成参考页。
 
 旧路径、反射差异、类型标签与历史数据回退步骤集中在[迁移指南](../../site/reference/migration.md)。具体实施记录与基准见 [#593](https://github.com/Luo-root/pulse/issues/593)。

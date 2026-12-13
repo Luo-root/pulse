@@ -4,7 +4,7 @@ Go library (`github.com/Luo-root/pulse`) — a **data-driven workflow execution 
 
 Product direction and cross-repo responsibilities: [`docs/design/workflow-foundation.md`](docs/design/workflow-foundation.md) ([#320](https://github.com/Luo-root/pulse/issues/320)). `pulse-durable` extends the core with checkpointed execution and, in later designs, durable waits and distributed run management. Planned capabilities are not implementation claims. Preserve the reusable definition / isolated execution model and one-way dependency: durable imports pulse, never the reverse; reliable submission/restoration primitives belong in the core, storage/Codec/run ownership belong in durable. The local data-arrival mechanism does not prohibit durable task claiming, wake-up scheduling or failover.
 
-The root package `pulse` provides five workflow constructors. Use `flow` for public types, assembly, node access, execution and results. `internal/engine` owns implementation, `fault` owns error contracts, `observe` and `yaml` consume the public API. The old imports are deprecated for one minor. The engine has no third-party dependencies.
+The root package `pulse` provides five workflow constructors. Use `flow` for public types, assembly, node access, execution and results. `internal/engine` owns implementation, `fault` owns error contracts, `observe` and `yaml` consume the public API. The engine has no third-party dependencies.
 
 Release target (prepared 2026-10-28): Pulse Core **v0.5.2**, requiring **Go 1.26.0+**. User documentation and examples describe the API in the same source tree. Keep version-specific details in installation, migration, and release notes. Confirm the remote tag and Release before reporting publication; documentation changes alone do not publish a version. pulse-durable **v0.1.0** is released. **Pulse and Durable do not share a release gate.** Core owns execution and checkpoint bridge primitives; Durable owns storage/Codec/run ownership. The benchmark-only SQLite adapter is not a maintained database Store deliverable. Continue 0.x iterations afterward; public API or runtime-semantic breaking changes still require a minor, never a patch. Once the agreed project goals are achieved and no foreseeable major structural changes remain, complete the detailed documentation and release each repository's stable version after auditing remote refs, the Go proxy, checksum database and retractions. Never reuse an occupied module version or predeclare `v1.0.0`; Core and Durable choose versions independently. Keep essential godoc/examples/migration notes current before then. Stage completion does not trigger releases; merging and publishing are the maintainer's decision. MemoryStore validates contracts only; claims about surviving process exit require a real persistent backend and exit/restart tests.
 
@@ -25,11 +25,10 @@ go test -race -count=1 ./...
 ## Repo layout
 
 ```
-*.go            # package pulse — workflow constructors and deprecated aliases
+*.go            # package pulse: five workflow constructors
 examples_test.go # root external examples — kept here for godoc
 tests/          # external public-API regression tests
 flow/           # public types, workflow operations and generated method documentation
-core/           # deprecated forwarding packages, removed after the compatibility window
 scripts/        # facade generator and API contract check
 internal/engine/ # definitions, runtime and white-box tests
 fault/          # shared public error contract (standard library only)

@@ -11,29 +11,28 @@ import (
 	"testing"
 
 	"github.com/Luo-root/pulse"
-	coreerrors "github.com/Luo-root/pulse/core/errors"
-	flow "github.com/Luo-root/pulse/core/flow"
 	"github.com/Luo-root/pulse/fault"
+	"github.com/Luo-root/pulse/flow"
 	"github.com/Luo-root/pulse/observe"
 	pulseyaml "github.com/Luo-root/pulse/yaml"
 )
 
-func TestLegacyErrorContract(t *testing.T) {
-	const skipped = coreerrors.ErrSkipped
+func TestFlowFacadeSkipError(t *testing.T) {
+	const skipped = fault.ErrSkipped
 	var skip *fault.SkipError
-	err := coreerrors.NoValue("result")
-	if skipped != fault.ErrSkipped || !errors.Is(err, skipped) || !errors.As(err, &skip) {
-		t.Fatalf("旧错误入口与共享错误契约不一致: %v", err)
+	err := fault.NoValue("result")
+	if !errors.Is(err, skipped) || !errors.As(err, &skip) || !reflect.DeepEqual(skip.Keys, []string{"result"}) {
+		t.Fatalf("NoValue 未保留跳过原因和键名: %v", err)
 	}
 }
 
 func TestFlowFacadeComposesGraph(t *testing.T) {
-	input := flow.NewKey[int]("input")
+	input := pulse.NewKey[int]("input")
 	argument := pulse.NewKey[int]("argument")
-	label := flow.NewKey[string]("label")
+	label := pulse.NewKey[string]("label")
 	computed := pulse.NewKey[int]("computed")
-	output := flow.NewKey[int]("output")
-	registry := flow.NewRegistry()
+	output := pulse.NewKey[int]("output")
+	registry := pulse.NewRegistry()
 	managedPublicOK(t, flow.RegisterKey(registry, input))
 	managedPublicOK(t, flow.RegisterKey(registry, argument))
 	managedPublicOK(t, flow.RegisterKey(registry, computed))
@@ -46,18 +45,18 @@ func TestFlowFacadeComposesGraph(t *testing.T) {
 	managedPublicOK(t, err)
 	childIn, childOut := childPorts[0], childPorts[1]
 
-	child, err := flow.New("child", "计算子图", flow.WithMaxRunning(1))
+	child, err := pulse.New("child", "计算子图", flow.WithMaxRunning(1))
 	managedPublicOK(t, err)
-	managedPublicOK(t, child.DeclareInput(flow.PortRef(childIn), flow.NewPort(label)))
+	managedPublicOK(t, child.DeclareInput(flow.PortRef(childIn), pulse.NewPort(label)))
 	managedPublicOK(t, child.DeclareOutput(flow.PortRef(childOut)))
 	var newNode func(string, string, []flow.KeyRef, []flow.KeyRef, func(*flow.RunCtx) error, ...flow.Aspect) *flow.Node = pulse.NewNode
-	var requires func(...pulse.Key[int]) []flow.KeyRef = flow.Requires[int]
+	var requires func(...flow.Key[int]) []flow.KeyRef = flow.Requires[int]
 	inputs := flow.Deps(requires(argument), flow.Requires(label))
 	managedPublicOK(t, child.Add(newNode("work", "读取动态端口与固定输入", inputs, flow.Provides(computed), func(rc *flow.RunCtx) error {
 		if err := flow.WaitAll(rc, inputs...); err != nil {
 			return err
 		}
-		value, err := pulse.Get(rc, argument)
+		value, err := flow.Get(rc, argument)
 		if err != nil {
 			return err
 		}
@@ -65,13 +64,13 @@ func TestFlowFacadeComposesGraph(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return pulse.Set(rc, computed, value+len(text))
+		return flow.Set(rc, computed, value+len(text))
 	}, flow.Retry(1, 0))))
 
-	root, err := pulse.New("root", "使用根包挂载核心子图", flow.WithMaxRunning(2))
+	root, err := pulse.New("root", "挂载计算子图", flow.WithMaxRunning(2))
 	managedPublicOK(t, err)
 	managedPublicOK(t, root.DeclareInput(flow.PortRef(parentIn)))
-	managedPublicOK(t, root.DeclareOutput(flow.NewPort(output)))
+	managedPublicOK(t, root.DeclareOutput(pulse.NewPort(output)))
 	managedPublicOK(t, flow.Sub(root, "mount", "混用类型化键与动态绑定", []flow.SubBind{
 		flow.InRef(parentIn, childIn),
 		flow.Fix(label, "ok"),
@@ -108,7 +107,7 @@ func TestFlowFacadeComposesGraph(t *testing.T) {
 	if want := execution.Site(); finished != want {
 		t.Fatalf("GraphFinished site = %+v, want %+v", finished, want)
 	}
-	var readOutput func(*flow.Execution, pulse.Key[int]) (int, flow.SlotState, error) = flow.ReadOutput[int]
+	var readOutput func(*flow.Execution, flow.Key[int]) (int, flow.SlotState, error) = flow.ReadOutput[int]
 	value, state, err := readOutput(execution, output)
 	managedPublicOK(t, err)
 	if value != 42 || state != flow.SlotStateReady {
@@ -118,11 +117,11 @@ func TestFlowFacadeComposesGraph(t *testing.T) {
 
 func TestFlowFacadeComposesManagedStream(t *testing.T) {
 	ctx := managedPublicContext(t)
-	g, err := flow.New("stream", "从宿主订阅受管流")
+	g, err := pulse.New("stream", "从宿主订阅受管流")
 	managedPublicOK(t, err)
 	key := pulse.NewKey[flow.Stream[int]]("messages")
-	managedPublicOK(t, g.DeclareOutput(flow.NewPort(key)))
-	managedPublicOK(t, flow.ProduceStream(g, "source", "发送一条消息", key, func(_ *pulse.RunCtx, writer *flow.StreamWriter[int]) error {
+	managedPublicOK(t, g.DeclareOutput(pulse.NewPort(key)))
+	managedPublicOK(t, flow.ProduceStream(g, "source", "发送一条消息", key, func(_ *flow.RunCtx, writer *flow.StreamWriter[int]) error {
 		return writer.Send(7)
 	}, flow.WithBuffer(1)))
 
@@ -166,10 +165,10 @@ nodes:
     out: {computed: output}
 `
 	input := pulse.NewKey[int]("input")
-	argument := flow.NewKey[int]("argument")
+	argument := pulse.NewKey[int]("argument")
 	computed := pulse.NewKey[int]("computed")
-	output := flow.NewKey[int]("output")
-	registry := flow.NewRegistry()
+	output := pulse.NewKey[int]("output")
+	registry := pulse.NewRegistry()
 	managedPublicOK(t, flow.RegisterKey(registry, input))
 	managedPublicOK(t, flow.RegisterKey(registry, argument))
 	managedPublicOK(t, flow.RegisterKey(registry, computed))
@@ -177,7 +176,7 @@ nodes:
 	var runs atomic.Int32
 	var increment flow.RunFunc = func(rc *flow.RunCtx) error {
 		runs.Add(1)
-		value, err := pulse.Get(rc, argument)
+		value, err := flow.Get(rc, argument)
 		if err != nil {
 			return err
 		}
@@ -192,7 +191,7 @@ nodes:
 	opts := pulseyaml.LoadOptions{
 		GraphID: "adapter",
 		Graph: []flow.Option{flow.WithObserver(observer), func(g *flow.Graph) {
-			managedPublicOK(t, g.DeclareOutput(flow.NewPort(output)))
+			managedPublicOK(t, g.DeclareOutput(pulse.NewPort(output)))
 		}},
 		ObserverFor: func(path string) flow.Observer {
 			mounts = append(mounts, path)
@@ -222,7 +221,7 @@ nodes:
 		entry string
 		err   error
 	}{{"Analyze", analyzeErr}, {"Load", loadErr}} {
-		if !errors.Is(result.err, coreerrors.ErrDuplicateSource) {
+		if !errors.Is(result.err, fault.ErrDuplicateSource) {
 			t.Errorf("%s conflict = %v, want ErrDuplicateSource", result.entry, result.err)
 		}
 	}
@@ -302,8 +301,8 @@ func TestFlowFacadeStopUsesCanonicalSentinel(t *testing.T) {
 	managedPublicOK(t, execution.Wait())
 	select {
 	case err := <-sendResult:
-		if err != coreerrors.ErrStreamStopped {
-			t.Fatalf("Send after Stop = %v, want %v", err, coreerrors.ErrStreamStopped)
+		if err != fault.ErrStreamStopped {
+			t.Fatalf("Send after Stop = %v, want %v", err, fault.ErrStreamStopped)
 		}
 	default:
 		t.Fatal("producer did not attempt Send after Stop")
