@@ -907,6 +907,33 @@ func TestMessageCheckpointConfirmedCommitSurvivesCancellation(t *testing.T) {
 	}
 }
 
+func TestHostCancellationBeforeMessageConfirmation(t *testing.T) {
+	for _, result := range []error{nil, context.Canceled} {
+		t.Run(fmt.Sprint(result), func(t *testing.T) {
+			f := newMessageTestFixture(t, 1)
+			delivery := f.delivery(t, 1)
+			// 单独控制原始宿主域，模拟执行和节点尚未收到取消通知的窗口。
+			host, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f.rc.exec.hostCtx = host
+			calls, failures, commits := 0, 0, 0
+			hooks := checkpointStreamTestHooks(new(checkpointProbe)).StreamHooks
+			hooks.FailMessage = func(context.Context, string) error { failures++; return nil }
+			hooks.Commit = func(context.Context, CheckpointMessageCommit) error { commits++; return nil }
+			messageTestCheckpoint(f, hooks)
+			err := HandleMessage(f.rc, delivery, func(*RunCtx, int) error {
+				calls++
+				cancel()
+				return result
+			}, WithMessageRetry(2, 0))
+			if !errors.Is(err, context.Canceled) || calls != 1 || failures != 0 || commits != 0 {
+				t.Fatalf("消息结果 %v，调用 %d 次，确认失败 %d 次，提交 %d 次", err, calls, failures, commits)
+			}
+			messageTestNoCommit(t, f)
+		})
+	}
+}
+
 func TestMessageCheckpointFailuresDoNotPublishOrReplenishBudget(t *testing.T) {
 	for _, mode := range []string{"exhausted", "last-attempt", "open-error", "commit-error", "fail-error", "host-cancel", "preflight"} {
 		t.Run(mode, func(t *testing.T) {

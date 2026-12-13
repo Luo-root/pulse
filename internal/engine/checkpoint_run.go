@@ -55,7 +55,7 @@ func (e *Execution) callCheckpoint(ctx, control context.Context, node, op string
 	if err := e.checkpointErr(); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := e.contextErr(ctx); err != nil {
 		return &executionCancellation{cause: err}
 	}
 	if err := control.Err(); err != nil {
@@ -85,7 +85,7 @@ func (e *Execution) callCheckpoint(ctx, control context.Context, node, op string
 		}
 		if stopped, ok := err.(*fault.CheckpointNotStarted); ok && stopped != nil {
 			// 同一父取消传播到两条链没有顺序保证；只认本次适用域的取消事实。
-			cause := ctx.Err()
+			cause := e.contextErr(ctx)
 			if cause == nil {
 				cause = control.Err()
 			}
@@ -221,11 +221,11 @@ func (e *Execution) finishCheckpointChain(n *Node, rc *RunCtx, ws *writeSet, roo
 	}
 	err, reason := e.classifyResult(err)
 	normal := reason == NodeCompleted || reason == NodeSkipped
-	if normal && rc.ctx.Err() != nil {
+	if canceled := e.contextErr(rc.ctx); normal && canceled != nil {
 		// 本地清理没有形成业务失败；不再提交，也不能确认失败耗掉根预算。
-		err = &executionCancellation{cause: rc.ctx.Err()}
+		err = &executionCancellation{cause: canceled}
 	}
-	if isCheckpointFailure(err) || isExecutionCancellation(err) || e.ctx.Err() != nil {
+	if isCheckpointFailure(err) || isExecutionCancellation(err) || e.contextErr(e.ctx) != nil {
 		return err // 可靠失败或执行中断不再尝试新的确认。
 	}
 	if normal && n.sub {
@@ -260,7 +260,7 @@ func (e *Execution) finishCheckpointChain(n *Node, rc *RunCtx, ws *writeSet, roo
 		}
 	}
 	// 取门后的复核可能取得新原因；取消和可靠失败仍不能落入业务失败确认。
-	if isCheckpointFailure(err) || isExecutionCancellation(err) || e.ctx.Err() != nil {
+	if isCheckpointFailure(err) || isExecutionCancellation(err) || e.contextErr(e.ctx) != nil {
 		return err
 	}
 	if !normal {
@@ -363,8 +363,8 @@ func retryCheckpoint(rc *RunCtx, next func(*RunCtx) error, attempts int, delay t
 		if failure := rc.exec.checkpointErr(); failure != nil {
 			err = failure
 		}
-		if (err == nil || isSkipped(err)) && rc.ctx.Err() != nil {
-			err = &executionCancellation{cause: rc.ctx.Err()}
+		if canceled := rc.exec.contextErr(rc.ctx); canceled != nil && (err == nil || isSkipped(err)) {
+			err = &executionCancellation{cause: canceled}
 		}
 		if err == nil || isSkipped(err) {
 			if cerr := ws.commit(rc.exec); cerr != nil {
@@ -372,7 +372,7 @@ func retryCheckpoint(rc *RunCtx, next func(*RunCtx) error, attempts int, delay t
 			}
 			return o.attempt(AspectAttemptFinished, attempt, parent.Scope, err, start)
 		}
-		if isCheckpointFailure(err) || isExecutionCancellation(err) || isErrorInspectionFailure(err) || rc.ctx.Err() != nil {
+		if isCheckpointFailure(err) || isExecutionCancellation(err) || isErrorInspectionFailure(err) || rc.exec.contextErr(rc.ctx) != nil {
 			return o.attempt(AspectAttemptFinished, attempt, parent.Scope, err, start)
 		}
 		// 确认失败先于下一轮；可靠失败本身也作为本次尝试的失败结果报告。

@@ -427,7 +427,7 @@ func (o aspectObservation) emit(event AspectEvent) error {
 			// 本层 Cancel 也可能只是业务返回后的清理，不能据此把独立 RPC 失败降为取消。
 			// 执行域取消、外层控制时限实际到期或已锁存的取消来源才足以保留 canceled；
 			// DeadlineExceeded 不会被后续清理 Cancel 覆盖。
-			if e.Reason == NodeCanceled && o.rc.exec.ctx.Err() == nil &&
+			if e.Reason == NodeCanceled && o.rc.exec.contextErr(o.rc.exec.ctx) == nil &&
 				o.rc.ctx.Err() != context.DeadlineExceeded && !isExecutionCancellation(event.Err) {
 				e.Reason = NodeFailed
 			}
