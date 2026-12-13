@@ -1,0 +1,300 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"runtime"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var (
+	shape = flag.String("shape", "", "图形或等待场景")
+	size  = flag.Int("size", 10000, "节点数或等待读者数")
+	watch = flag.Bool("watch", false, "安装观察者")
+	quota = flag.Int("quota", 4, "业务并发上限")
+)
+
+func checkProbe(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func memory() runtime.MemStats {
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return stats
+}
+
+func TestM1Measure(t *testing.T) {
+	if *shape == "" {
+		t.Skip("复跑脚本按场景单独执行")
+	}
+	runtime.GOMAXPROCS(4)
+	if *shape == "publish" || *shape == "cancel" {
+		blocked(t)
+		return
+	}
+	n := *size
+	g, err := New("reuse", "", WithMaxRunning(*quota))
+	checkProbe(err)
+	keys := make([]Key[int], n)
+	var calls atomic.Int64
+	for i := range n {
+		id := strconv.Itoa(i)
+		keys[i] = NewKey[int](id)
+		var inputs []Key[int]
+		if i > 0 {
+			switch *shape {
+			case "chain":
+				inputs = keys[i-1 : i]
+			case "diamond":
+				if i%3 == 0 {
+					inputs = keys[i-2 : i]
+				} else {
+					inputs = keys[i-i%3 : i-i%3+1]
+				}
+			case "wide": // 每个节点独立提供自己的值。
+			default:
+				t.Fatal(*shape)
+			}
+		}
+		checkProbe(g.Add(NewNode(id, "", Requires(inputs...), Provides(keys[i]), func(rc *RunCtx) error {
+			for _, input := range inputs {
+				value, err := Get(rc, input)
+				if err != nil || value != 42 {
+					return fmt.Errorf("输入 %v / %v", value, err)
+				}
+			}
+			calls.Add(1)
+			return Set(rc, keys[i], 42)
+		})))
+	}
+	runtime.GC()
+	before := memory()
+	start := time.Now()
+	checkProbe(g.Validate().Err())
+	validate := time.Since(start).Nanoseconds()
+	allocated := memory().TotalAlloc - before.TotalAlloc
+	checkProbe(g.Run(t.Context(), Inputs{}))
+	runtime.GC()
+	before = memory()
+	count := max(4, 30000/n)
+	start = time.Now()
+	for range count {
+		checkProbe(g.Run(t.Context(), Inputs{}))
+	}
+	elapsed := time.Since(start).Nanoseconds()
+	bytes := memory().TotalAlloc - before.TotalAlloc
+	if calls.Load() != int64((count+1)*n) {
+		t.Fatal("调用计数异常", calls.Load())
+	}
+	fmt.Printf("SAMPLE,%d,%d,%d,%d,,,,,,,\n", validate, allocated, elapsed/int64(count), bytes/uint64(count))
+}
+
+type probeCount struct{ waiting, running, finished, called atomic.Int32 }
+
+func blocked(t *testing.T) {
+	n := *size
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	g, err := New("blocked", "", WithMaxRunning(*quota))
+	checkProbe(err)
+	input := NewKey[int]("input")
+	started, release := make(chan struct{}), make(chan struct{})
+	checkProbe(g.Add(NewNode("source", "", nil, Provides(input), func(rc *RunCtx) error {
+		close(started)
+		select {
+		case <-release:
+			return Set(rc, input, 42)
+		case <-rc.Context().Done():
+			return rc.Context().Err()
+		}
+	})))
+	seen := make([]probeCount, n+1)
+	for i := 1; i <= n; i++ {
+		checkProbe(g.Add(NewNode(strconv.Itoa(i), "", Requires(input), nil, func(rc *RunCtx) error {
+			seen[i].called.Add(1)
+			v, err := Get(rc, input)
+			if v != 42 || err != nil {
+				return fmt.Errorf("输入 %v / %v", v, err)
+			}
+			return nil
+		})))
+	}
+	checkProbe(g.Validate().Err())
+	var opts []ExecOption
+	if *watch {
+		opts = append(opts, WithExecObserver(ObserverFunc{
+			Waiting:  func(_ Site, id string) { seen[g.nodeIDs[id]].waiting.Add(1) },
+			Running:  func(_ Site, id string) { seen[g.nodeIDs[id]].running.Add(1) },
+			Finished: func(_ Site, id string, _ NodeFinishReason, _ error) { seen[g.nodeIDs[id]].finished.Add(1) },
+		}))
+	}
+	runtime.GC()
+	base := memory()
+	initial := runtime.NumGoroutine()
+	start := time.Now()
+	e, err := g.NewExecution(ctx, Inputs{}, opts...)
+	checkProbe(err)
+	checkProbe(e.Start())
+	startup := time.Since(start).Nanoseconds()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// 在观察者开关两侧核对相同的等待事实，逐个确认观察回调已经进入。
+	for i := 1; i <= n; i++ {
+		for {
+			checkProbe(ctx.Err())
+			e.mu.Lock()
+			waiting := e.states[i].status == NodeStatusWaiting
+			e.mu.Unlock()
+			if waiting && (!*watch || seen[i].waiting.Load() > 0) {
+				break
+			}
+			runtime.Gosched()
+		}
+	}
+	ready := time.Since(start).Nanoseconds()
+	runtime.GC()
+	during := memory()
+	delta := runtime.NumGoroutine() - initial
+	var want int32
+	start = time.Now()
+	if *shape == "publish" {
+		want = 1
+		close(release)
+	} else {
+		e.Cancel()
+	}
+	err = e.Wait()
+	finish := time.Since(start).Nanoseconds()
+	allocated := memory().TotalAlloc - base.TotalAlloc
+	if want == 1 && err != nil || want == 0 && !errors.Is(err, context.Canceled) {
+		t.Fatal("终态异常", err)
+	}
+	for i := range seen {
+		if i > 0 && seen[i].called.Load() != want {
+			t.Fatal("业务调用异常", i)
+		}
+		if *watch {
+			running := want
+			if i == 0 {
+				running = 1
+			}
+			if seen[i].waiting.Load() != 1 || seen[i].running.Load() != running || seen[i].finished.Load() != 1 {
+				t.Fatal("事件计数异常", i)
+			}
+		}
+	}
+	fmt.Printf("SAMPLE,,,,,%d,%d,%d,%d,%d,%d,%d\n", startup, ready, delta, int64(during.StackInuse)-int64(base.StackInuse), int64(during.HeapAlloc)-int64(base.HeapAlloc), finish, allocated)
+}
+
+// 第一个读者的等待事件必须允许第二个读者先完成。源在两个等待事件进入后提前发布。
+func TestM1ObserverInterleaving(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	first, second, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	g, err := New("interleaving", "", WithObserver(ObserverFunc{Waiting: func(_ Site, id string) {
+		switch id {
+		case "first":
+			close(first)
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
+		case "second":
+			close(second)
+		}
+	}}))
+	checkProbe(err)
+	k := NewKey[int]("key")
+	checkProbe(g.Add(NewNode("source", "", nil, Provides(k), func(rc *RunCtx) error {
+		for _, wait := range []chan struct{}{first, second} {
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		checkProbe(Set(rc, k, 42))
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})))
+	checkProbe(g.Add(NewNode("first", "", Requires(k), nil, func(rc *RunCtx) error { return nil })))
+	checkProbe(g.Add(NewNode("second", "", Requires(k), nil, func(rc *RunCtx) error { close(done); return nil })))
+	checkProbe(g.Run(ctx, Inputs{}))
+}
+
+func TestM1SkipAndCancel(t *testing.T) {
+	for _, mode := range []string{"skip", "mixed", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			var waiting, finished, calls atomic.Int32
+			const count = 64
+			ready := make(chan struct{})
+			g, err := New("gate", "", WithObserver(ObserverFunc{
+				Waiting: func(_ Site, id string) {
+					if id != "source" && waiting.Add(1) == count {
+						close(ready)
+					}
+				},
+				Finished: func(_ Site, _ string, _ NodeFinishReason, _ error) { finished.Add(1) },
+			}))
+			checkProbe(err)
+			a, b := NewKey[int]("a"), NewKey[int]("b")
+			checkProbe(g.Add(NewNode("source", "", nil, Provides(a, b), func(rc *RunCtx) error {
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				checkProbe(Skip(rc, a))
+				if mode == "mixed" {
+					return Set(rc, b, 42)
+				}
+				return Skip(rc, b)
+			})))
+			for i := range count {
+				checkProbe(g.Add(NewNode(strconv.Itoa(i), "", Requires(a, b), nil, func(rc *RunCtx) error {
+					calls.Add(1)
+					return nil
+				})))
+			}
+			e, err := g.NewExecution(ctx, Inputs{})
+			checkProbe(err)
+			checkProbe(e.Start())
+			if mode == "cancel" {
+				select {
+				case <-ready:
+					e.Cancel()
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			err = e.Wait()
+			var want int32
+			if mode == "mixed" {
+				want = count
+			}
+			if mode == "cancel" && !errors.Is(err, context.Canceled) || mode != "cancel" && err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() != want || waiting.Load() != count || finished.Load() != count+1 {
+				t.Fatal("调用或回调计数异常", calls.Load(), waiting.Load(), finished.Load())
+			}
+		})
+	}
+}
