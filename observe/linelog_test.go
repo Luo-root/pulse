@@ -412,6 +412,50 @@ func TestLineSinkCapturesWriteError(t *testing.T) {
 	}
 }
 
+type lineWriterFunc func([]byte) (int, error)
+
+func (w lineWriterFunc) Write(p []byte) (int, error) { return w(p) }
+
+func TestLineSinkShortWriteKeepsFirstError(t *testing.T) {
+	var writeErr error
+	s := NewLineSink(lineWriterFunc(func(p []byte) (int, error) {
+		return len(p) - 1, writeErr
+	}), WithImmediate())
+	s.Write(Record{Event: "short"})
+	if err := s.Err(); err != io.ErrShortWrite {
+		t.Fatalf("Err = %v, want io.ErrShortWrite", err)
+	}
+	writeErr = errors.New("disk on fire")
+	s.Write(Record{Event: "failed"})
+	if err := s.Flush(); err != io.ErrShortWrite {
+		t.Fatalf("Flush = %v, want first error", err)
+	}
+}
+
+type panickingRecordError struct{ payload any }
+
+func (e panickingRecordError) Error() string { panic(e.payload) }
+
+func TestTextSinksKeepTerminalRecordsWhenErrorPanics(t *testing.T) {
+	var lines, logs bytes.Buffer
+	sinks := MultiSink{
+		NewLineSink(&lines, WithImmediate()),
+		SlogSink{Logger: slog.New(slog.NewTextHandler(&logs, nil))},
+	}
+	sinks.Write(Record{Event: EventNodeRunFinished, Status: "failed", Err: panickingRecordError{"private-panic"}})
+	sinks.Write(Record{Event: EventGraphFinished, Status: "failed", Err: panickingRecordError{nil}})
+	for name, output := range map[string]string{"line": lines.String(), "slog": logs.String()} {
+		for _, fact := range []string{EventNodeRunFinished, EventGraphFinished} {
+			if strings.Count(output, fact) != 1 {
+				t.Errorf("%s: want one %s, got %q", name, fact, output)
+			}
+		}
+		if strings.Count(output, "failed") != 2 || strings.Count(output, "panickingRecordError") != 2 || strings.Contains(output, "private-panic") {
+			t.Errorf("%s: want two failures with error type only, got %q", name, output)
+		}
+	}
+}
+
 // TestLineSinkFactParityWithSlogSink 两个出口的**事实面**对照：同一条记录分别
 // 过 LineSink 与 SlogSink，每个事实都必须在，且**出现的先后完全一致**。
 //

@@ -70,7 +70,7 @@ func run() (err error) {
 
 正常运行会输出 `pulse.graph_started`、`pulse.node_wait_finished`、`pulse.node_run_finished` 和 `pulse.graph_finished`。时间、耗时与执行身份来自实际运行，每次都可能不同。
 
-`g.Run` 包含创建 Execution、Start 和 Wait，因此返回前已发出运行结束回调。`LineSink` 默认缓冲 32 KiB，最后一批未必达到阈值；应在生产者停止写入后、关闭底层 writer 或退出进程前调用 `Flush()` 并检查结果。需要每条即时可见时，可在构造时加 `observe.WithImmediate()`，仍应检查最后的 `Flush()`。
+`g.Run` 成功启动后会调用 `Wait`，返回前已发出运行结束回调。`LineSink` 默认缓冲 32 KiB，最后一批可能未达到阈值。生产者停止写入后，应在关闭底层 writer 或退出进程前调用 `Flush()` 并检查结果。`observe.WithImmediate()` 会逐条调用 writer，仍应检查最后的 `Flush()`。
 
 ## 配置与身份
 
@@ -195,7 +195,7 @@ observedApproval := flow.NamedAspect("approval", approvalAspect)
 | `e.Snapshot()` | 这一轮目前进行到哪里 | 不依赖 Observer、不产生事件，不带业务值 |
 | `MemorySink.Snapshot()` | 出口已经收到了哪些记录 | 返回记录切片的浅拷贝，不是执行状态快照 |
 
-执行状态在回调前迁移，所以回调内可以读取 `e.Snapshot()`。其中 `Graph.Execution` / `Graph.Path` 与回调的 Site 和 Record 的归因属性一致。`waiting` 节点若还有 pending 输入，就在等输入；输入全部到达或没有输入时，在等进入 Run 的机会，不能仅据此认定它在等并发名额。
+执行状态在回调前迁移，所以回调内可以读取 `e.Snapshot()`。其中 `Graph.Execution` / `Graph.Path` 与回调的 Site 和 Record 的归因属性一致。使用 `flow.WithExecWaitTracking()` 后，`Snapshot.Waits` 列出本层执行中引擎可见的等待原因和目标。例如，`waiting` 节点可能在等输入或并发名额，`running` 节点也可能在等受管流容量。
 
 Snapshot 分别采样定义、节点状态与槽位，不保证某一瞬间的原子视图。`Child` 是最近一次已创建尝试的活子 Execution，失败或取消后仍保留；继续调用 `Child.Snapshot()` 会得到另一个时刻的读数。图在 Wait 收尾时转为终态，只 Start 不 Wait 时仍为 running。
 
@@ -210,6 +210,8 @@ Snapshot 分别采样定义、节点状态与槽位，不保证某一瞬间的�
 | `&MemorySink{}` | 测试断言、演示、收集事件 | 用 `Len()` / `Snapshot()` 读取；记录保留在内存中 |
 | `MultiSink{sink1, sink2}` | 同一记录写到多个出口 | 按序调用并跳过 nil 成员。成员 panic 后继续写后续出口。宿主分别刷新或关闭叶子出口 |
 | `NewAsyncSink(inner, opts...)` | 将较慢出口的写入交给单个后台 worker | 用 `Flush(ctx)` / `Close(ctx)` 检查结果，并查看 `Dropped()` |
+
+`NewLineSink` 和 `NewAsyncSink` 按顺序应用选项，跳过 `nil`。如果 `Record.Err.Error()` 触发 panic，`LineSink` 的默认版式和 `SlogSink` 仍输出该记录，错误字段只标明错误类型和格式化失败，例如 `<*app.ReadError: Error panicked>`。`Record.Err` 保留原错误。
 
 `Sink` 只要求一个方法：
 
@@ -240,7 +242,9 @@ type Sink interface {
 
 默认版式依次输出时间、状态、带单位耗时、事件、来源、属性、宿主、错误和 trace。状态列宽为下限，长值不截断；属性按插入序保留，文本值按需加引号。颜色依据错误与耗时，不根据自由状态文本猜测业务语义。默认渲染复用缓冲、不经过 slog；自定义渲染器的分配由实现自身决定。
 
-底层 writer 为 nil、缓冲大小非法或渲染器为 nil，属于构造时的编程错误，会 panic。LineSink 会串行调用 writer，所以 writer 无须因这个 Sink 而额外支持并发。写错误以首错为准，`Err()` 和 `Flush()` 都可返回它；失败批次会清空以避免无限积累。Flush 只负责写出缓冲，不关闭底层 writer。
+`NewLineSink` 在 writer 为 `nil` 或缓冲大小非法时 panic。`WithRenderer(nil)` 在创建选项时立即 panic。`LineSink` 串行调用 writer，`Flush()` 写出缓冲，底层 writer 由宿主关闭。
+
+`Err()` 和正常返回的 `Flush()` 报告首个写错误。短写时优先保留 writer 返回的错误，若为 `nil` 则记 `io.ErrShortWrite`。writer 触发 panic 时，`LineSink` 按首错规则记录 `observe: LineSink writer panicked`，再向调用方传播原 panic。此时 writer 可能已经写出部分或全部内容。后续写入使用新批次，失败批次不会重发。
 
 ## AsyncSink 参考
 
@@ -251,7 +255,7 @@ type Sink interface {
 | `WithCapacity(n)` | 预分配有界队列，默认 1024 条；n 必须大于 0 |
 | 默认满队列策略 | 阻塞生产者，保留背压 |
 | `DropOnFull()` | 满时丢弃新记录，计入 Dropped |
-| `Dropped()` | 合计未送达的记录，包括满队列丢弃、关闭后写入、关闭唤醒的阻塞写入、关闭超时残留和 inner.Write panic |
+| `Dropped()` | 统计满队列丢弃、关闭后写入、关闭唤醒的阻塞写入、关闭取消或超时后的队列残留，以及触发 `inner.Write` panic 的记录 |
 
 inner 为 nil 或容量非法时，NewAsyncSink 会 panic。单个 worker 按 FIFO 调用 inner.Write，并串行执行内层刷新与错误查询；AsyncSink 不会让同一个 inner 的 Write / Flush / Err 相互并发。
 
@@ -277,7 +281,9 @@ ctx 也限制等待内层 Flush / Err 的时间，但不能强制中断没有 co
 | inner.Write panic | 捕获、该条计入 Dropped，worker 继续处理后续记录 |
 | inner.Flush / Err panic | 返回固定错误 `observe: AsyncSink inner Flush/Err panicked`，不格式化 panic 正文 |
 
-Flush / Err 的 panic 不会把已经交给 inner.Write 的记录计为 Dropped。若 panic payload 是 error，返回错误的 Unwrap 会保留它，可通过 errors.Is / errors.As 检查；固定 Error 文本不调用 payload.Error，即使该方法本身会 panic 也能安全报告。worker 仍可处理后续记录。
+`inner.Flush` 或 `inner.Err` 触发 panic 时，`Dropped()` 保持原值。若 panic 值为 `error`，返回错误的 `Unwrap()` 保留它，供 `errors.Is` / `errors.As` 检查。固定错误文本避免调用该值的 `Error()`。
+
+直接包装 `LineSink` 时，`WithImmediate()` 或达到缓冲阈值都会在 `inner.Write` 中调用 writer。若 writer 此时 panic，`Dropped()` 加一，即使该行已经写出。如果 writer 在 `Flush(ctx)` 或 `Close(ctx)` 触发的内层刷新中 panic，该次刷新返回上表中的固定错误。两种情况下都可用 `LineSink.Err()` 查询首错。
 
 进程关闭路径应显式检查 Flush 或 Close；异步队列不会在进程退出后继续存在。需要停止 worker 时使用 Close。
 

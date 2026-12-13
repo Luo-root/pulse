@@ -14,7 +14,7 @@ Go 1.26.0 or later is required. Select a matching Pulse dependency using the [in
 
 ## Complete example
 
-This program embeds usable YAML and registers one `[]string` input key and one counting factory. It needs no files, environment variables or external services. A successful run prints `count=3`. Registration, Load, Inputs and Run errors are explicitly checked.
+The node doubles `21` and the host reads the result after execution. YAML declares the input, wiring and output. The Go program registers the keys and function, then authorizes the `output` port through `AllowedOutputs`. [Go quickstart](../site/en/guide/quickstart.md)
 
 ```go
 package main
@@ -31,18 +31,15 @@ import (
 
 const document = `
 version: 1
-description: Count a literal list
 seeds:
-  - key: {name: items, type: "[]string"}
-    from: {kind: literal, value: [alpha, beta, gamma]}
+  - key: {name: input, type: int}
+    from: {value: 21}
 nodes:
-  - id: count
-    description: Print the number of items
-    uses: demo.count
-    requires: [{name: items, type: "[]string"}]
-    provides: []
-    timeout: 2s
-    retry: {attempts: 3, delay: 10ms}
+  - id: double
+    uses: demo.double
+    requires: [{name: input, type: int}]
+    provides: [{name: output, type: int}]
+outputs: [{name: output, type: int}]
 `
 
 func main() {
@@ -52,26 +49,27 @@ func main() {
 }
 
 func run() error {
-	items := pulse.NewKey[[]string]("items")
+	input := pulse.NewKey[int]("input")
+	output := pulse.NewKey[int]("output")
 	reg := pulse.NewRegistry()
-	if err := flow.RegisterKey(reg, items); err != nil {
-		return err
+	for _, key := range flow.Keys(input, output) {
+		if err := flow.RegisterKey(reg, key); err != nil {
+			return err
+		}
 	}
-	if err := reg.Register("demo.count", func(rc *flow.RunCtx) error {
-		values, err := flow.Get(rc, items)
+	if err := reg.Register("demo.double", func(rc *flow.RunCtx) error {
+		value, err := flow.Get(rc, input)
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Printf("count=%d\n", len(values)); err != nil {
-			return err
-		}
-		return nil
+		return flow.Set(rc, output, value*2)
 	}); err != nil {
 		return err
 	}
 
 	g, plan, err := pulseyaml.Load([]byte(document), reg, pulseyaml.LoadOptions{
-		GraphID: "demo",
+		GraphID:        "double",
+		AllowedOutputs: []flow.Port{pulse.NewPort(output)},
 	})
 	if err != nil {
 		return err
@@ -80,14 +78,31 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := g.Run(context.Background(), in); err != nil {
+	e, err := g.NewExecution(context.Background(), in)
+	if err != nil {
 		return err
+	}
+	defer e.Cancel()
+	if err := e.Start(); err != nil {
+		return err
+	}
+	if err := e.Wait(); err != nil {
+		return err
+	}
+	for _, port := range plan.Outputs() {
+		value, state, err := port.Read(e)
+		if err != nil {
+			return err
+		}
+		fmt.Println(value, state)
 	}
 	return nil
 }
 ```
 
-The YAML decoder produces a generic list, which Inputs converts to the registered `[]string` type. This is literal shape alignment and needs no resolver.
+The program prints `42 ready`. `plan.Inputs(nil)` uses the literal value from the document. `plan.Outputs()` lists authorized ordinary outlets in document order. Once `Wait` succeeds, the host reads each outlet's value and state.
+
+When you only need to know whether execution succeeded, `return g.Run(context.Background(), in)` is shorthand for creating, starting and waiting for the execution.
 
 ## APIs and assembly stages
 
@@ -119,11 +134,11 @@ Each SeedPlan.Inputs call creates an independent input table, allowing execution
 |---|---|---|
 | `GraphID` | Root definition identity | Required; the engine separately creates an execution identity for each run |
 | `Graph` | Root `[]flow.Option` | For options such as `flow.WithObserver` and `flow.WithAspects`. Children inherit the effective execution environment |
-| `MaxRunning` | Shared running-node quota for the declaration tree | Prefer configuring the quota here; defaults to unlimited, and mount nodes consume no quota themselves |
+| `MaxRunning` | Shared running-node quota for the declaration tree | Mount nodes consume no quota themselves |
 | `ObserverFor` | `func(path string) flow.Observer` | Selects separate observers at child mount sites; omit when destinations need not differ |
 | `AllowedOutputs` | `[]flow.Port` | Ordinary ports the host allows a document to export. Matches by name and actual Go type. Defaults to denying all requests |
 
-A positive MaxRunning overrides WithMaxRunning in Graph. MaxRunning <= 0 does not override it. An int zero cannot distinguish an unspecified option from an explicit 0; for the default unlimited tree, avoid separately setting WithMaxRunning in Graph.
+Prefer setting the concurrency limit in `LoadOptions.MaxRunning` alone. A positive value overrides `flow.WithMaxRunning` in `Graph`. Zero and negative values retain the setting from `Graph`. Omitting both gives unlimited concurrency.
 
 ObserverFor is called once per child mount during actual graph assembly, with paths such as `step` or `outer/inner`. Configure the root observer through Graph, not this callback. Returning nil leaves that site to inherit the parent execution's observer. The build-only validation tree and Analyze do not call ObserverFor or emit observation events. An inherited observer can still distinguish layers from every callback's Site.Path.
 
@@ -167,6 +182,8 @@ Import aliases do not affect type tags. For a composite or generic type containi
 These fields match the current [Document / NodeSpec / SeedSpec](load.go) and [GraphSpec](subgraph.go). Node declaration order does not determine execution order; data dependencies determine when Run can begin.
 
 Load and Analyze accept exactly one YAML document. Appending another with `---`, including an empty document, returns an error. Trailing whitespace, comments, and a single document's end marker remain valid. Unknown configuration fields also return an error, including misspelled `timeuot` or `retry.attmpts`, so important settings cannot silently disappear. Custom `from.kind` values and arbitrary business fields inside `from.value` remain host-defined and are not restricted by the configuration field list.
+
+`Load` and `Analyze` reject `null` entries in `nodes`, `seeds`, `requires` and `provides` at the root and in every template, including unused ones. The same rule applies to root `outputs`. Errors identify the original index, for example `graphs.child.nodes[1].requires[0]`. A whole optional list set to `null` counts as omitted. Business data inside `from.value` may contain null entries.
 
 Numeric values for `version` and `retry.attempts` at every node level must be YAML integer scalars within the host Go `int` range. Fractions, integral floats such as `1.0` or `2e0`, numeric strings, and out-of-range values return errors rather than being truncated. Omitted fields and `null` remain unset; version 0 / 1 and the default for attempts <= 0 keep their existing rules. This restriction does not apply to business `from.value` data, whose numbers follow the literal conversion rules below.
 
@@ -349,7 +366,7 @@ At run time, every mount and every retry attempt creates an independent child Ex
 | Child seeds skip | Becomes a FixSkip bind at the mount; from is ignored |
 | The same child key in both in and out | Pass-through: the parent value is directly the child outlet value, with no internal reader or producer required |
 
-Both keys must be registered and their actual types must match. A non-pass-through in key must be required by the child; a non-pass-through out key must be provided by it. An in key cannot also be produced inside the child or declared in that child's seeds, since either would give the input two sources. Pass-through still forbids an internal producer.
+Register both keys with matching Go types. The child must read each `in` key unless it passes that key directly through a same-name `out` port. If a child node or fixed `seeds` entry already supplies that key, both `Load` and `Analyze` reject the `in` binding regardless of internal readers. Use `errors.Is(err, fault.ErrDuplicateSource)` to identify the conflict.
 
 Non-skip child seeds support only literal or an omitted kind. Env / file / context and other kinds are rejected during assembly. Resolve external values through the root SeedPlan and pass them with in. Duplicate child seeds, unknown references, empty nodes, invalid binds and reference cycles are reported during assembly. A reference cycle includes a concrete path. Nesting itself has no fixed depth limit.
 
@@ -357,7 +374,7 @@ Non-skip child seeds support only literal or an omitted kind. Env / file / conte
 
 Each reference site's in / out / seeds independently determines the spec's interface. If one of two mounts wires an input and the other does not, the second still lacks a source; the diagnostic points to that mount path. Validation does not merge the sites' inputs to excuse the missing bind.
 
-Each child's sources, declared outlets and dependencies use the core Validate / Start criteria. An out-declared child outlet with no producer is therefore rejected during Load, without waiting until execution to discover that it never arrived.
+Each child's sources, outlets and dependencies use the engine's static checks. An `out` port can receive its value from a child node, a same-name `in` port or a fixed child seed. If the source is missing, `Load` and `Analyze` report the mount path during assembly.
 
 Every graphs declaration is checked. A spec with no references has no mount interface: an unresolved Requires could become a future in inlet, so missing sources are not judged there. Known literal / skip seeds are still real external sources; a node providing the same key makes both Load and Analyze reject it with ErrDuplicateSource. Empty nodes, duplicate IDs, known source conflicts, reference cycles and dependency cycles remain checked. Load also checks its registered factories and actual types. Concrete nested references inside templates are still checked against their wiring.
 

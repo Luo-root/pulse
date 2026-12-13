@@ -35,6 +35,36 @@ func TestDecoderRejectsUnknownConfigurationFields(t *testing.T) {
 	}
 }
 
+func TestDecoderRejectsNullDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		doc   string
+	}{
+		{"nodes[1]", "nodes: [{id: first, uses: noop}, null, {id: last, uses: noop}]"},
+		{"seeds[1]", "seeds: [{key: {name: input, type: string}}, ~]\nnodes: [{id: n, uses: noop}]"},
+		{"nodes[0].requires[0]", "nodes: [{id: n, uses: noop, requires: [null]}]"},
+		{"nodes[0].provides[1]", "nodes: [{id: n, uses: noop, provides: [{name: input, type: string}, null]}]"},
+		{"graphs.child.nodes[1]", "graphs: {child: {nodes: [{id: leaf, uses: noop}, null]}}\nnodes: [{id: n, graph: child, in: {input: input}}]"},
+		{"graphs.a.seeds[0]", "graphs: {z: {nodes: [null]}, a: {seeds: [null], nodes: [{id: leaf, uses: noop}]}}\nnodes: [{id: n, uses: noop}]"},
+		{"graphs.child.nodes[1].requires[1]", `
+seeds: [{key: {name: input, type: string}, from: {value: &empty null}}]
+graphs:
+  child:
+    nodes:
+      - {id: first, uses: noop}
+      - {id: second, uses: noop, requires: [{name: input, type: string}, *empty]}
+nodes: [{id: n, uses: noop}]`},
+		{"graphs.child.nodes[0].provides[0]", `
+seeds: [{key: {name: input, type: string}, from: {value: &fields {provides: [null]}}}]
+graphs: {child: {nodes: [{id: leaf, uses: noop, <<: *fields}]}}
+nodes: [{id: n, uses: noop}]`},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			assertDecoderRejects(t, tc.doc, tc.field)
+		})
+	}
+}
+
 // 第二份文档只用合法字段，独立验证文档数检查，而非依靠 KnownFields 报错。
 func TestDecoderRejectsExtraDocuments(t *testing.T) {
 	const first = "version: 1\nnodes: [{id: first, uses: noop}]\n"
@@ -79,7 +109,7 @@ func assertDecoderRejects(t *testing.T, doc, want string) {
 }
 
 func TestDecoderAcceptsSingleDocumentEndings(t *testing.T) {
-	const first = "version: 1\nnodes: [{id: first, uses: noop}]\n"
+	const first = "version: 1\nseeds: null\noutputs: null\nnodes: [{id: first, uses: noop, requires: null, provides: null}]\n"
 	reg := pulse.NewRegistry()
 	reg.MustRegister("noop", func(*flow.RunCtx) error { return nil })
 	for _, tail := range []string{"", "\n  \n", "# final comment\n", "...\n", "...\n# final comment\n\n"} {
@@ -110,6 +140,7 @@ func TestDecoderPreservesSeedValuesAndKinds(t *testing.T) {
 		"timeuot": "business value",
 		"retry":   map[string]any{"attmpts": 3},
 		"items":   []any{map[string]any{"custom-field": true}},
+		"nodes":   []any{nil},
 	}
 	calls := 0
 	reg.MustRegister("check", func(rc *flow.RunCtx) error {
@@ -132,7 +163,7 @@ observer: host-hint
 seeds:
   - key: {name: payload, type: "interface {}"}
     from:
-      value: {timeuot: business value, retry: {attmpts: 3}, items: [{custom-field: true}]}
+      value: {timeuot: business value, retry: {attmpts: 3}, items: [{custom-field: true}], nodes: [null]}
   - key: {name: custom, type: string}
     from: {kind: plugin-x, env: META_ENV, path: sample.json, key: request.user, value: {selector: item-id}}
 nodes:

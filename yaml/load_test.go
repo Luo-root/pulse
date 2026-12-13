@@ -15,7 +15,7 @@ import (
 	pulseyaml "github.com/Luo-root/pulse/yaml"
 )
 
-// 同一宿主运行两份文档。结果通过计划枚举，只有业务体需要预先知道键的类型。
+// 同一宿主运行多份文档。结果通过计划枚举，只有业务体需要预先知道键的类型。
 func TestLoadRootOutputs(t *testing.T) {
 	reg := pulse.NewRegistry()
 	count := pulse.NewKey[int]("count")
@@ -68,6 +68,22 @@ graphs:
 nodes: [{id: mounted, graph: child, in: {topic: topic}, out: {private: report}}]
 outputs: [{name: report, type: string}]
 `, []result{{"report", "ok", flow.SlotStateReady}}},
+		{`
+graphs:
+  child:
+    seeds: [{key: {name: topic, type: string}, from: {value: fixed}}]
+    nodes: [{id: source, uses: zero, provides: [{name: count, type: int}]}]
+nodes: [{id: mounted, graph: child, out: {topic: report}}]
+outputs: [{name: report, type: string}]
+`, []result{{"report", "fixed", flow.SlotStateReady}}},
+		{`
+seeds: [{key: {name: topic, type: string}, from: {value: forwarded}}]
+graphs:
+  child:
+    nodes: [{id: source, uses: zero, provides: [{name: count, type: int}]}]
+nodes: [{id: mounted, graph: child, in: {topic: topic}, out: {topic: report}}]
+outputs: [{name: report, type: string}]
+`, []result{{"report", "forwarded", flow.SlotStateReady}}},
 	} {
 		g, plan, err := pulseyaml.Load([]byte(tc.doc), reg, opts)
 		if err != nil {

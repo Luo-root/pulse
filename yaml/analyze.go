@@ -234,7 +234,7 @@ func prepareAnalysis(doc *Document) (*flow.Registry, *analysisTypes, error) {
 			return nil, nil, fmt.Errorf("pulse/yaml: outputs[%d]: %w", i, err)
 		}
 	}
-	for _, name := range sortedNames(doc.Graphs) {
+	for _, name := range sortedMapKeys(doc.Graphs) {
 		if err := collect(doc.Graphs[name], name); err != nil {
 			return nil, nil, err
 		}
@@ -257,7 +257,7 @@ func prepareAnalysis(doc *Document) (*flow.Registry, *analysisTypes, error) {
 	if err := connect(doc.Nodes, ""); err != nil {
 		return nil, nil, err
 	}
-	for _, name := range sortedNames(doc.Graphs) {
+	for _, name := range sortedMapKeys(doc.Graphs) {
 		if err := connect(doc.Graphs[name].Nodes, name); err != nil {
 			return nil, nil, err
 		}
@@ -310,7 +310,7 @@ func prepareAnalysis(doc *Document) (*flow.Registry, *analysisTypes, error) {
 	for i := range doc.Outputs {
 		doc.Outputs[i].Type = placeholderTag
 	}
-	for _, name := range sortedNames(doc.Graphs) {
+	for _, name := range sortedMapKeys(doc.Graphs) {
 		spec, err := normalize(doc.Graphs[name])
 		if err != nil {
 			return nil, nil, err

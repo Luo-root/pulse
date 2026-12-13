@@ -61,7 +61,7 @@ type GraphSpec struct {
 // 遍历按名字排序取第一条，所以同一份文档每次报同一句。
 func checkGraphRefs(graphs map[string]GraphSpec) error {
 	refs := make(map[string][]string, len(graphs))
-	for _, name := range sortedNames(graphs) {
+	for _, name := range sortedMapKeys(graphs) {
 		spec := graphs[name]
 		if len(spec.Nodes) == 0 {
 			return fmt.Errorf("pulse/yaml: graph %q has no nodes", name)
@@ -113,7 +113,7 @@ func checkGraphRefs(graphs map[string]GraphSpec) error {
 		color[name] = black
 		return nil
 	}
-	for _, name := range sortedNames(graphs) {
+	for _, name := range sortedMapKeys(graphs) {
 		if color[name] == white {
 			if err := visit(name); err != nil {
 				return err
@@ -194,28 +194,21 @@ func subBinds(n NodeSpec, graphName string, child GraphSpec, reg *flow.Registry)
 	}
 
 	binds := make([]flow.SubBind, 0, len(n.In)+len(n.Out))
-	// **透传**：同一条子侧键既挂在 `in:` 又挂在 `out:`。它是一条声明——父侧喂进去的值
-	// 就是这条出口的值（引擎的出口判据同样认它：同名入口 + 出口是透传，见
-	// problemsOutputsLocked）。所以下面两条「内部得有人读 / 有人产出」对透传不适用：
-	// 那条键的值来自父侧，不在子图内部产生。
-	passThrough := func(childKey string) bool {
-		_, ok := n.Out[childKey]
-		return ok
-	}
 	for _, childKey := range sortedMapKeys(n.In) {
-		if !required[childKey] && !passThrough(childKey) {
-			return nil, fmt.Errorf("node %q: graph %q reads %q in the binding but no node of it requires that key",
-				n.ID, graphName, childKey)
-		}
+		// 先判来源冲突，避免同一处接线因增减内部读者而改变错误身份。
 		if provided[childKey] {
-			// 父侧 in 和子图生产者会给同一键提供两个来源。保留与 DeclareInput 相同的哨兵。
 			return nil, fmt.Errorf("node %q: graph %q provides %q inside, so the binding cannot also feed it with in: — "+
 				"a key has exactly one source, and the parent's seed would hit %w the first time this step runs",
 				n.ID, graphName, childKey, fault.ErrDuplicateSource)
 		}
 		if seeded[childKey] {
 			return nil, fmt.Errorf("node %q: graph %q seeds %q and the binding also feeds it with in: — "+
-				"one of the two is redundant, and the one from the parent would be silently ignored",
+				"one of the two is redundant, and the one from the parent would be silently ignored (%w)",
+				n.ID, graphName, childKey, fault.ErrDuplicateSource)
+		}
+		// 同名入口与出口可以直接透传，子图内部无需额外的读者。
+		if _, passThrough := n.Out[childKey]; !required[childKey] && !passThrough {
+			return nil, fmt.Errorf("node %q: graph %q reads %q in the binding but no node of it requires that key",
 				n.ID, graphName, childKey)
 		}
 		b, err := bind(childKey, n.In[childKey], true)
@@ -224,11 +217,9 @@ func subBinds(n NodeSpec, graphName string, child GraphSpec, reg *flow.Registry)
 		}
 		binds = append(binds, b)
 	}
+	// 出口可以来自内部生产者、父侧 in 或固定 seed。checkSubgraphs 统一读取
+	// 引擎对完整端口表的来源检查结果（Topology.Problems）。
 	for _, childKey := range sortedMapKeys(n.Out) {
-		if !provided[childKey] && !passThrough(childKey) {
-			return nil, fmt.Errorf("node %q: graph %q produces %q in the binding but no node of it provides that key",
-				n.ID, graphName, childKey)
-		}
 		b, err := bind(childKey, n.Out[childKey], false)
 		if err != nil {
 			return nil, err
@@ -509,9 +500,9 @@ func (a *assembler) declarePorts(child *flow.Graph, n NodeSpec, spec GraphSpec) 
 	if err != nil {
 		return err
 	}
-	seeded, err := a.seedPorts(n.ID, spec)
+	seeded, err := resolveSeedPorts(sortedSeeds(spec.Seeds), a.reg)
 	if err != nil {
-		return err
+		return fmt.Errorf("pulse/yaml: node %q seed: %w", n.ID, err)
 	}
 	if err := child.DeclareInput(append(in, seeded...)...); err != nil {
 		return fmt.Errorf("pulse/yaml: node %q in: %w", n.ID, err)
@@ -524,23 +515,6 @@ func (a *assembler) declarePorts(child *flow.Graph, n NodeSpec, spec GraphSpec) 
 		return fmt.Errorf("pulse/yaml: node %q out: %w", n.ID, err)
 	}
 	return nil
-}
-
-// seedPorts 把子图 `seeds:` 里那几条键翻成端口声明（顺序按键名排序，与 Fix 绑定同序）。
-func (a *assembler) seedPorts(nodeID string, spec GraphSpec) ([]flow.Port, error) {
-	out := make([]flow.Port, 0, len(spec.Seeds))
-	for _, s := range sortedSeeds(spec.Seeds) {
-		tag, ok := a.reg.TypeTagOf(s.Key.Name)
-		if !ok {
-			return nil, fmt.Errorf("pulse/yaml: node %q seed: key %q is not registered", nodeID, s.Key.Name)
-		}
-		ref, err := a.reg.ResolveKey(s.Key.Name, tag)
-		if err != nil {
-			return nil, fmt.Errorf("pulse/yaml: node %q seed: %w", nodeID, err)
-		}
-		out = append(out, flow.PortRef(ref))
-	}
-	return out, nil
 }
 
 // ports 把一侧接线里的**子侧**键翻成端口声明，顺序按键名排序（声明顺序确定，
@@ -639,7 +613,7 @@ func templateTopology(g *flow.Graph, seeded []flow.SubBind, ports []flow.Port, u
 // 键名 / 类型 / 值能不能对上登记表，由装配期的 seedBinds 构造固定绑定来判，
 // 未引用模板与实际挂载用同一个函数。
 func checkSubSeeds(graphs map[string]GraphSpec) error {
-	for _, name := range sortedNames(graphs) {
+	for _, name := range sortedMapKeys(graphs) {
 		seen := make(map[string]bool, len(graphs[name].Seeds))
 		for _, s := range graphs[name].Seeds {
 			if !s.Skip {
@@ -675,22 +649,13 @@ func referencedGraphs(doc Document) map[string]bool {
 		}
 	}
 	add(doc.Nodes)
-	for _, name := range sortedNames(doc.Graphs) {
+	for _, name := range sortedMapKeys(doc.Graphs) {
 		add(doc.Graphs[name].Nodes)
 	}
 	return out
 }
 
-func sortedNames(m map[string]GraphSpec) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedMapKeys(m map[string]string) []string {
+func sortedMapKeys[V any](m map[string]V) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)

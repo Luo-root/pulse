@@ -1,6 +1,7 @@
 package observe
 
 import (
+	"errors"
 	"io"
 	"os"
 	"slices"
@@ -169,8 +170,8 @@ const (
 // # 契约
 //
 //   - **并发安全**：内部一把锁保护缓冲与出口；
-//   - **写错误**记在 Err()（首错为准），不 panic、不阻断后续写入；
-//     错误后的缓冲会被丢弃（不无限增长）；
+//   - **写错误**记在 Err()（首错为准），失败批次不会重发。writer 返回短写且
+//     没有提供错误时记 io.ErrShortWrite；writer panic 时记写入失败并传播原 panic；
 //   - **关闭前 Flush()**：未达阈值的最后一批仍在内存里；要每条即时可见用
 //     WithImmediate()；
 //   - 需要 JSON 结构化输出、或要接宿主既有 logger 时，用 SlogSink。
@@ -185,7 +186,7 @@ type LineSink struct {
 	err       error
 }
 
-// NewLineSink 构造行式出口。w 为 nil 视为编程错误（panic）；w 只需被本 Sink
+// NewLineSink 构造行式出口，忽略 nil 选项。w 为 nil 视为编程错误（panic）；w 只需被本 Sink
 // 串行调用（内部已加锁），不需要自身并发安全。
 func NewLineSink(w io.Writer, opts ...LineOption) *LineSink {
 	if w == nil {
@@ -193,7 +194,9 @@ func NewLineSink(w io.Writer, opts ...LineOption) *LineSink {
 	}
 	o := lineOpts{bufSize: defaultLineBufSize, prefix: DefaultLinePrefix}
 	for _, opt := range opts {
-		opt(&o)
+		if opt != nil {
+			opt(&o)
+		}
 	}
 	if o.bufSize <= 0 {
 		panic("observe: LineSink buffer size must be > 0")
@@ -239,15 +242,28 @@ func (s *LineSink) Err() error {
 	return s.err
 }
 
-// flushLocked 写出并清空缓冲；失败记首错并丢弃该批（不无限增长）。
+// flushLocked 先取出当前批次。writer 可能写出部分或全部内容后 panic，
+// 此时写入进度未知，后续 Flush 不得重放该批次。原 panic 由调用方处理。
 func (s *LineSink) flushLocked() {
 	if len(s.buf) == 0 {
 		return
 	}
-	if _, err := s.w.Write(s.buf); err != nil && s.err == nil {
+	batch := s.buf
+	s.buf = s.buf[:0]
+	returned := false
+	defer func() {
+		if !returned && s.err == nil {
+			s.err = errors.New("observe: LineSink writer panicked")
+		}
+	}()
+	n, err := s.w.Write(batch)
+	returned = true
+	if err == nil && n < len(batch) {
+		err = io.ErrShortWrite
+	}
+	if s.err == nil {
 		s.err = err
 	}
-	s.buf = s.buf[:0]
 }
 
 // appendLine 编码一条记录为完整行（含换行）：行首标识 + 行体 + 换行。
@@ -370,7 +386,7 @@ func (s *LineSink) appendTail(dst []byte, r Record) []byte {
 		painted := false
 		dst, painted = s.paint(dst, ansiRed)
 		dst = append(dst, "err="...)
-		dst = AppendTextValue(dst, r.Err.Error())
+		dst = AppendTextValue(dst, recordErrorText(r.Err))
 		dst = s.unpaint(dst, painted)
 	}
 	if r.TraceID != "" {

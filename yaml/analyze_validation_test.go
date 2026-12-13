@@ -74,6 +74,11 @@ graphs:
   child: {nodes: [{id: leaf, uses: f, requires: [{name: a, type: string}]}]}
 nodes: [{id: step, graph: child, in: {typo: b}}]
 `, "no node of it requires"},
+		{"出口没有来源", `
+graphs:
+  child: {nodes: [{id: leaf, uses: f}]}
+nodes: [{id: step, graph: child, out: {typo: b}}]
+`, `declared output "typo" is never produced`},
 		{"漏接必需输入", `
 graphs:
   child:
@@ -145,24 +150,32 @@ nodes: [{id: root, uses: f}]
 }
 
 func TestSubgraphInputConflictRetainsDuplicateSource(t *testing.T) {
-	const doc = `
-graphs:
-  child: {nodes: [{id: leaf, uses: f, provides: [{name: a, type: string}]}]}
-nodes: [{id: step, graph: child, in: {a: b}, out: {a: c}}]
-`
 	reg := pulse.NewRegistry()
 	for _, name := range []string{"a", "b", "c"} {
 		flow.MustRegisterKey(reg, pulse.NewKey[string](name))
 	}
 	reg.MustRegister("f", func(*flow.RunCtx) error { return nil })
 	opts := pulseyaml.LoadOptions{GraphID: "source-conflict"}
-	_, analyzeErr := pulseyaml.Analyze([]byte(doc), opts)
-	_, _, loadErr := pulseyaml.Load([]byte(doc), reg, opts)
-	if !errors.Is(analyzeErr, fault.ErrDuplicateSource) || !errors.Is(loadErr, fault.ErrDuplicateSource) {
-		t.Fatalf("Analyze = %v, Load = %v, want ErrDuplicateSource from both", analyzeErr, loadErr)
-	}
-	if analyzeErr.Error() != loadErr.Error() || !strings.Contains(loadErr.Error(), `node "step": graph "child" provides "a" inside`) {
-		t.Fatalf("both diagnostics should identify the mount and conflicting key: Analyze = %v, Load = %v", analyzeErr, loadErr)
+	for _, tc := range []struct {
+		name, child, want string
+	}{
+		{"provider", `nodes: [{id: leaf, uses: f, provides: [{name: a, type: string}]}]`, `provides "a" inside`},
+		{"provider-with-reader", `nodes: [{id: leaf, uses: f, provides: [{name: a, type: string}]}, {id: reader, uses: f, requires: [{name: a, type: string}]}]`, `provides "a" inside`},
+		{"seed", `seeds: [{key: {name: a, type: string}, from: {value: x}}], nodes: [{id: leaf, uses: f}]`, `seeds "a"`},
+	} {
+		for _, binding := range []string{"in: {a: b}", "in: {a: b}, out: {a: c}"} {
+			t.Run(tc.name+"/"+binding, func(t *testing.T) {
+				doc := []byte("graphs: {child: {" + tc.child + "}}\nnodes: [{id: step, graph: child, " + binding + "}]")
+				_, analyzeErr := pulseyaml.Analyze(doc, opts)
+				_, _, loadErr := pulseyaml.Load(doc, reg, opts)
+				if !errors.Is(analyzeErr, fault.ErrDuplicateSource) || !errors.Is(loadErr, fault.ErrDuplicateSource) {
+					t.Fatalf("Analyze = %v, Load = %v, want ErrDuplicateSource from both", analyzeErr, loadErr)
+				}
+				if analyzeErr.Error() != loadErr.Error() || !strings.Contains(loadErr.Error(), `node "step": graph "child" `+tc.want) {
+					t.Fatalf("both diagnostics should identify the mount and conflicting key: Analyze = %v, Load = %v", analyzeErr, loadErr)
+				}
+			})
+		}
 	}
 }
 
