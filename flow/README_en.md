@@ -80,6 +80,10 @@ func run(ctx context.Context) error {
 
 `Graph` owns the topology and ports. Each `Execution` owns its inputs, slots, cancellation, and outcome. After assembly, call `Graph.Validate` to inspect `Errors` and `Warnings`, or use `Err()` on the report to retrieve the first blocking error. Successful validation seals the definition tree. `Execution.Start` also checks the inputs and conditions for that execution. [Lifecycle reference](../site/en/reference/lifecycle.md)
 
+## Retry selected failures
+
+Use `Retry` or `WithMessageRetry` for a fixed interval. `RetryPolicy` adds error filtering, exponential backoff, a delay cap and jitter. Apply `policy.Aspect()` to a node or pass `policy.MessageOption()` to `HandleMessage` or `WithMessageHandling`. Each boundary owns its attempts, with separate node writes and message acknowledgement. Checkpointed runs support fixed delays and `MaxDelay`. [Examples and restrictions](../site/en/guide/retry-cancellation.md)
+
 ## Implementation ownership
 
 | Capability | API and implementation |

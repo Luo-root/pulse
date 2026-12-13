@@ -37,6 +37,29 @@ Putting `Retry` outside `Timeout` gives each attempt a separate two-second limit
 
 An error chain containing `CheckpointError` stops Retry immediately, even if this graph has no checkpoint configuration. For example, a body returning an external tool's reliable commit failure runs only once under `Retry(3, 0)`. The operation may already have committed without returning confirmation; retrying would repeat an operation with an uncertain outcome. The host should read authoritative records before deciding how to recover.
 
+## Filter errors and choose backoff
+
+Suppose the host uses `errBusy` for rate limiting. Import `errors` and replace `flow.Retry(3, 100*time.Millisecond)` above with `policy.Aspect()` to return all other errors immediately.
+
+```go
+policy := flow.RetryPolicy{
+	Attempts:    5,
+	Delay:       100 * time.Millisecond,
+	MaxDelay:    500 * time.Millisecond,
+	Exponential: true,
+	Jitter:      true,
+	RetryIf:     func(err error) bool { return errors.Is(err, errBusy) },
+}
+```
+
+Five attempts allow up to four delays. The successive caps are 100, 200, 400 and 500 ms. Jitter samples uniformly from 1 ns through the current cap. With `Jitter` off, the delay equals the cap. The `Delay` field on `AspectBackoffStarted` and `AspectBackoffFinished` reports the selected interval for a node. A nonpositive `Delay` retries immediately. A nonpositive `MaxDelay` uses the largest `time.Duration`. A zero policy runs once.
+
+Pulse calls `RetryIf` synchronously only when the runtime allows another attempt and the budget permits it. A nil filter allows a retry. Returning false preserves the error chain. A panic fails error inspection. Keep the callback short and safe for concurrent use when sharing a policy. Each retry layer counts its own attempts. If an inner layer stops early, the outer layer can still retry the returned error.
+
+For individual messages, use `flow.HandleMessage(rc, delivery, fn, policy.MessageOption())` or pass `flow.WithMessageHandling(policy.MessageOption())` to `ConsumeStream` or `TeeStream`. The last message retry option wins. Waiting temporarily releases the business quota. Success acknowledges the current delivery once.
+
+With `WithExecCheckpoint`, only fixed intervals and `MaxDelay` are supported. Setting `RetryIf`, `Exponential` or `Jitter` raises `CheckpointError` upon entering the corresponding retry boundary. [Checkpoint retry budgets](../reference/checkpoint.md)
+
 ## Failed attempt outputs are not published
 
 Each Retry attempt has an independent output write set: a staging area for that attempt's `Set` and `Skip`. Suppose the body writes a result before a later check fails:

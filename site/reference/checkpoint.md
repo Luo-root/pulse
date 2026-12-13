@@ -65,6 +65,8 @@ type CheckpointHooks struct {
 
 Retry 的持久边界由有效切面链位置和父 Scope 区分，不能从函数指针或本次调用次数猜测。根完整链 Limit 为 1；最终已确认失败后，Resume 不得给它刷新根作用域或重试预算。新的完整业务运行应使用新的 RunID。
 
+检查点游标记录尝试次数，提前停止决定和下一次允许执行的时刻缺少持久记录。节点与消息的 `RetryPolicy` 支持固定间隔和 `MaxDelay`。设置 `RetryIf`、`Exponential` 或 `Jitter` 时，引擎在打开相应嵌套尝试或消息尝试前锁存 `CheckpointError`，操作名为 `retry policy`。此时完整节点的根尝试可能已打开，配置错误本身不消耗业务失败预算。
+
 ## 恢复计划先整批核验
 
 NodeCheckpoint 的 Reason 只能是 completed 或 skipped。Outputs 必须恰好覆盖该节点全部 Provides，含隐式 skipped；状态只能为 ready/skipped，键名、真实类型和值可赋值性必须匹配。pending 不是已确认成果。合法 nil 接口与 typed nil 保持 ready。

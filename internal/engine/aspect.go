@@ -208,19 +208,24 @@ func Timeout(d time.Duration) Aspect {
 // 换一条新的写暂存——所以它的重入是「有边界的重入」、放行；用户自己写的重试切面开不了
 // 边界，第二次推进会当场被拒（见 `RunCtx.beginAdvance` 与 `ErrNextCalledTwice`）。
 func Retry(attempts int, delay time.Duration) Aspect {
-	if attempts <= 0 {
-		attempts = 1
-	}
+	return RetryPolicy{Attempts: attempts, Delay: delay}.Aspect()
+}
+
+// Aspect 将策略应用于整个节点，沿用 Retry 的写暂存、推进闸与观察事件。
+func (p RetryPolicy) Aspect() Aspect {
+	p = p.normalized()
 	return func(rc *RunCtx, next func(*RunCtx) error) error {
-		o, rc := beginAspect(rc, AspectRetry, "", attempts)
+		o, rc := beginAspect(rc, AspectRetry, "", p.Attempts)
 		o.emit(AspectEvent{Phase: AspectStarted})
 		return o.runControl(rc, func(rc *RunCtx) error {
 			if rc.exec.checkpoint != nil {
-				return retryCheckpoint(rc, next, attempts, delay, o)
+				if err := p.checkCheckpoint(rc.exec); err != nil {
+					return err
+				}
+				return retryCheckpoint(rc, next, p.Attempts, p.Delay, o)
 			}
-			var err error
 			resumed := false
-			for i := 1; i <= attempts; i++ {
+			for i := 1; ; i++ {
 				// 实际分配写集后才报告进入，首次不是重试。失败写集整份丢弃。
 				prev := rc.writes
 				ws := &writeSet{outer: prev}
@@ -234,7 +239,7 @@ func Retry(attempts int, delay time.Duration) Aspect {
 				}
 				start := time.Now()
 				o.attempt(AspectAttemptStarted, a, "", nil, time.Time{})
-				err = next(rc)
+				err := next(rc)
 				rc.writes = prev
 
 				// 成功或正常 skip 提交前，检查 Retry 本层的取消状态。
@@ -247,20 +252,21 @@ func Retry(attempts int, delay time.Duration) Aspect {
 					return o.attempt(AspectAttemptFinished, a, "", err, start)
 				}
 				err = o.attempt(AspectAttemptFinished, a, "", err, start)
-				if isCheckpointFailure(err) || isExecutionCancellation(err) || isErrorInspectionFailure(err) || rc.ctx.Err() != nil {
+				if isCheckpointFailure(err) || rc.ctx.Err() != nil {
 					return err
 				}
-				if i < attempts {
-					if werr := o.backoff(rc, a, "", delay); werr != nil {
-						return werr
-					}
-					// 退避计时结束后，观察回调仍可能在返回前取消本层。
-					if ctxErr := rc.ctx.Err(); ctxErr != nil {
-						return ctxErr
-					}
+				delay, stop := p.next(i, err)
+				if stop != nil {
+					return stop
+				}
+				if werr := o.backoff(rc, a, "", delay); werr != nil {
+					return werr
+				}
+				// 退避计时结束后，观察回调仍可能在返回前取消本层。
+				if ctxErr := rc.ctx.Err(); ctxErr != nil {
+					return ctxErr
 				}
 			}
-			return err
 		})
 	}
 }

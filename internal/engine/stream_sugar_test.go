@@ -30,8 +30,8 @@ func TestStreamSugarMessageOptionCopies(t *testing.T) {
 		for _, apply := range cfg.messageOptions {
 			apply(&message)
 		}
-		if message.attempts != 2 {
-			t.Fatalf("message option applications share caller storage: attempts=%d", message.attempts)
+		if message.retry.Attempts != 2 {
+			t.Fatalf("message option applications share caller storage: attempts=%d", message.retry.Attempts)
 		}
 	}
 	open := newStreamConfig([]StreamOption{streamOpenOption(streamConfig{
