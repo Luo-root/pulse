@@ -44,9 +44,9 @@ type Graph struct {
 	outPortOrder []keyRef
 
 	nodes []*Node
-	// nodeIDs 只用于查重，声明和报错顺序仍由 nodes 决定。
-	// 在整批校验通过后才建表/更新，失败的装配不能占住名字。由 mu 保护。
-	nodeIDs map[string]struct{}
+	// nodeIDs 由装配查重、依赖推导和执行状态共用。单节点省略索引，位置为 0。
+	// 整批校验通过后在 mu 下更新，封口后只读。
+	nodeIDs map[string]int
 
 	// aspects / observer / maxRunning 是这张图**自己声明**的默认运行策略。
 	// 它们只是声明：某一次运行的**有效值**在创建 `Execution` 时算出来
@@ -345,14 +345,14 @@ func (g *Graph) addAllLocked(nodes []*Node) error {
 
 	// —— 提交段：到这一步不会再失败 ——
 	if len(nodes) > 0 && len(g.nodes)+len(nodes) > 1 && g.nodeIDs == nil {
-		g.nodeIDs = make(map[string]struct{}, len(g.nodes)+len(nodes))
-		for _, existing := range g.nodes {
-			g.nodeIDs[existing.id] = struct{}{}
+		g.nodeIDs = make(map[string]int, len(g.nodes)+len(nodes))
+		for i, existing := range g.nodes {
+			g.nodeIDs[existing.id] = i
 		}
 	}
 	for _, n := range nodes {
 		if g.nodeIDs != nil {
-			g.nodeIDs[n.id] = struct{}{}
+			g.nodeIDs[n.id] = len(g.nodes)
 		}
 		for _, k := range n.requires {
 			_ = g.keys.register(k)

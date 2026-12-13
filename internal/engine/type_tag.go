@@ -44,7 +44,11 @@ func keyTypeTag(typ reflect.Type, original bool) string {
 		}
 		return typeArguments(text, original)
 	}
-	// 按反射顺序只替换类型位置，保留业务字段、同名外部包及结构体标签。
+	return compositeTypeTag(typ, text, original)
+}
+
+// 仅复合类型需要递归处理。按反射顺序替换类型位置，保留业务字段、同名外部包及结构体标签。
+func compositeTypeTag(typ reflect.Type, text string, original bool) string {
 	var out strings.Builder
 	appendType := func(child reflect.Type) {
 		before, after, found := strings.Cut(text, child.String())

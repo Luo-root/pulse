@@ -101,7 +101,7 @@ func openManagedStreamCheckpoint[T any](rc *RunCtx, ref keyRef, cfg streamConfig
 		}
 	} else {
 		cached = &checkpointStreamCache{}
-		s = checkpointManagedStream[T](cfg.buf)
+		s = newManagedStream[T](cfg.buf)
 		s.checkpoint = &checkpointStream{exec: rc.exec, descriptor: declaration, request: &request, cached: cached}
 		cached.endpoint = Stream[T]{state: s}
 		if failure.streams == nil {
@@ -118,11 +118,6 @@ func openManagedStreamCheckpoint[T any](rc *RunCtx, ref keyRef, cfg streamConfig
 		return nil, rc.streams.classifyFailure(err)
 	}
 	return s, nil
-}
-
-func checkpointManagedStream[T any](capacity int) *managedStream[T] {
-	return &managedStream[T]{queue: make(chan Delivery[T], capacity), changed: make(chan struct{}),
-		done: make(chan struct{}), capacity: capacity, pending: make(map[uint64]*managedMessage[T])}
 }
 
 // normalizeCheckpointStreamRecord 在安装前按声明类型赋值，不原地改钩子的 Pending。
@@ -177,7 +172,7 @@ func (Stream[T]) pulseRestoreCheckpoint(e *Execution, descriptor CheckpointStrea
 	if endpoint, exists := e.checkpointStreams[descriptor.ID]; exists {
 		return endpoint
 	}
-	s := checkpointManagedStream[T](descriptor.Capacity)
+	s := newManagedStream[T](descriptor.Capacity)
 	s.checkpoint = &checkpointStream{exec: e, descriptor: descriptor, restore: true, cached: cached}
 	if descriptor.Terminal == StreamFailed {
 		// 集成层已验证并确认来源根失败。历史别名只恢复只读失败端点，

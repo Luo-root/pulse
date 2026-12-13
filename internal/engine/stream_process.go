@@ -313,7 +313,7 @@ func (b *messageOutput[T]) readyLocked() (<-chan struct{}, error) {
 		return nil, fmt.Errorf("pulse: Send: message sequence exhausted")
 	}
 	if len(s.pending) > s.capacity-len(b.values) {
-		return s.changed, nil
+		return s.watchLocked(), nil
 	}
 	return nil, nil
 }

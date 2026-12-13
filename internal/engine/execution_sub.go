@@ -165,7 +165,7 @@ func bindLiveSubOutputs(id string, outputs []liveSubOutput, publish bool) error 
 	}
 	for _, output := range outputs {
 		output.parent.target = output.child
-		close(output.parent.done)
+		output.parent.signalLocked()
 	}
 	return nil
 }

@@ -532,11 +532,12 @@ func TestTeeStopInterruptsPendingReceive(t *testing.T) {
 				}
 				for {
 					endpoint.state.mu.Lock()
-					done, changed := endpoint.state.stopped, endpoint.state.changed
-					endpoint.state.mu.Unlock()
-					if done {
+					if endpoint.state.stopped {
+						endpoint.state.mu.Unlock()
 						return nil
 					}
+					changed := endpoint.state.watchLocked()
+					endpoint.state.mu.Unlock()
 					if err := waitMessageCapacity(rc, changed); err != nil {
 						return err
 					}

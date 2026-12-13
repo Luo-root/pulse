@@ -353,7 +353,7 @@ func TestCheckpointNamedPayloadInstall(t *testing.T) {
 	if err := checkCheckpointStreamRecord(request, record); err != nil {
 		t.Fatal(err)
 	}
-	stream := checkpointManagedStream[inputNames](1)
+	stream := newManagedStream[inputNames](1)
 	defer func() {
 		if !stream.mu.TryLock() {
 			t.Error("checkpoint install retained the stream lock")
@@ -383,7 +383,7 @@ func TestCheckpointNamedPayloadInstall(t *testing.T) {
 	if err := checkCheckpointStreamRecord(request, invalid); err == nil {
 		t.Fatal("checkpoint validation accepted a merely coercible payload")
 	}
-	untouched := checkpointManagedStream[inputNames](2)
+	untouched := newManagedStream[inputNames](2)
 	if err := untouched.installCheckpointRecord(invalid); err == nil {
 		t.Fatal("checkpoint installer accepted a merely coercible payload")
 	}

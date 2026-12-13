@@ -76,6 +76,16 @@ func (s *nodeStreams) add(output streamLifecycle) {
 	s.mu.Unlock()
 }
 
+// 写端只会在末尾追加。取样后只读已有元素，调用端在锁外检查失败和执行收尾。
+func (s *nodeStreams) snapshot() ([]streamLifecycle, error) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.outputs[:len(s.outputs):len(s.outputs)], s.operationErr
+}
+
 func (s *nodeStreams) ownsOutput(output streamLifecycle) bool {
 	if s == nil {
 		return false
@@ -109,10 +119,7 @@ func (rc *RunCtx) finishStreamsResult(err error) error {
 		return err
 	}
 	err = rc.streams.classifyFailure(err)
-	rc.streams.mu.Lock()
-	outputs := append([]streamLifecycle(nil), rc.streams.outputs...)
-	operationErr := rc.streams.operationErr
-	rc.streams.mu.Unlock()
+	outputs, operationErr := rc.streams.snapshot()
 	if (err == nil || isSkipped(err)) && operationErr != nil {
 		err = rc.streams.classifyFailure(operationErr)
 	}

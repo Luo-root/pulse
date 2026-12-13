@@ -85,7 +85,7 @@ func (s *managedStream[T]) checkpointSendReadyLocked() (<-chan struct{}, error) 
 		return nil, fmt.Errorf("pulse: Send: message sequence exhausted")
 	}
 	if len(s.pending) >= s.capacity {
-		return s.changed, nil
+		return s.watchLocked(), nil
 	}
 	return nil, nil
 }
@@ -161,12 +161,10 @@ func (s *managedStream[T]) checkpointFinish(err error) (CheckpointStreamFinish, 
 // lockCheckpointStreamFinishes 与消息事务按状态锁地址取同一组操作门。
 // 完整链从终态取样直到可靠确认、本地安装都持门；Stop 只能在整段之前或之后发生。
 func lockCheckpointStreamFinishes(rc *RunCtx) (func(), error) {
-	if rc.streams == nil {
+	outputs, _ := rc.streams.snapshot()
+	if len(outputs) == 0 {
 		return func() {}, nil
 	}
-	rc.streams.mu.Lock()
-	outputs := append([]streamLifecycle(nil), rc.streams.outputs...)
-	rc.streams.mu.Unlock()
 	locks := make(streamLocks, 0, len(outputs))
 	for _, output := range outputs {
 		if stream, ok := output.(interface{ streamLock() streamLock }); ok {
@@ -183,24 +181,14 @@ func lockCheckpointStreamFinishes(rc *RunCtx) (func(), error) {
 // installCheckpointStreamFinishes 在完整链确认之后、释放操作门之前安装写端终态。
 // 外层 finishStreams 随后仍做原有收尾，端点的 finish 按已安装事实幂等。
 func installCheckpointStreamFinishes(rc *RunCtx, err error) {
-	if rc.streams == nil {
-		return
-	}
-	rc.streams.mu.Lock()
-	outputs := append([]streamLifecycle(nil), rc.streams.outputs...)
-	rc.streams.mu.Unlock()
+	outputs, _ := rc.streams.snapshot()
 	for _, output := range outputs {
 		output.finish(err)
 	}
 }
 
 func checkpointFinishes(rc *RunCtx, err error) []CheckpointStreamFinish {
-	if rc.streams == nil {
-		return nil
-	}
-	rc.streams.mu.Lock()
-	outputs := append([]streamLifecycle(nil), rc.streams.outputs...)
-	rc.streams.mu.Unlock()
+	outputs, _ := rc.streams.snapshot()
 	var records []CheckpointStreamFinish
 	for _, output := range outputs {
 		if stream, ok := output.(interface {
@@ -222,10 +210,7 @@ func checkpointChainResult(rc *RunCtx, err error) error {
 		return err
 	}
 	err = rc.streams.classifyFailure(err)
-	rc.streams.mu.Lock()
-	operationErr := rc.streams.operationErr
-	outputs := append([]streamLifecycle(nil), rc.streams.outputs...)
-	rc.streams.mu.Unlock()
+	outputs, operationErr := rc.streams.snapshot()
 	if err == nil || isSkipped(err) {
 		if operationErr != nil {
 			err = rc.streams.classifyFailure(operationErr)

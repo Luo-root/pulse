@@ -532,6 +532,10 @@ func TestTopologyStableAndIsolated(t *testing.T) {
 	if !reflect.DeepEqual(second, fourth) {
 		t.Fatalf("运行改变了形状：\n%+v\n%+v", second, fourth)
 	}
+	fourth.Nodes[0].Provides = append(fourth.Nodes[0].Provides, KeyShape{Name: "extra"})
+	if fourth.Nodes[1].Requires[0].Name != a1.Name() {
+		t.Fatal("追加输出覆盖了下一节点的输入")
+	}
 	fourth.Order[0] = "MUTATED"
 	fourth.Nodes[1].Requires[0].From.NodeID = "MUTATED"
 	fourth.Edges[0].Keys[0] = "MUTATED"

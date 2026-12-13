@@ -31,13 +31,12 @@ type streamWaitGraph struct {
 func (w *streamWaitGraph) event(label, at string) int {
 	i := len(w.events)
 	w.events = append(w.events, streamWaitEvent{label: label, at: at})
-	w.dep.in = append(w.dep.in, nil)
 	w.dep.out = append(w.dep.out, nil)
 	return i
 }
 
 func (w *streamWaitGraph) wait(from, to int, reason string) {
-	w.dep.out[from] = append(w.dep.out[from], depOut{to: to, keys: []string{reason}})
+	w.dep.out[from] = append(w.dep.out[from], depOut{to: to, label: reason})
 }
 
 func (w *streamWaitGraph) sendWait(from, to int, reason string) {
@@ -65,10 +64,7 @@ func (evaluation streamEvaluation) problemsLifecycle(out map[string][]error, che
 		}
 	}
 	w := &streamWaitGraph{
-		dep: depGraph{
-			in:  make([][]depIn, 0, eventCount),
-			out: make([][]depOut, 0, eventCount),
-		},
+		dep:    depGraph{out: make([][]depOut, 0, eventCount)},
 		events: make([]streamWaitEvent, 0, eventCount),
 	}
 	starts, finishes := make(map[*streamNode]int), make(map[*streamNode]int)
@@ -251,7 +247,7 @@ func (evaluation streamEvaluation) problemsLifecycle(out map[string][]error, che
 				}
 				for _, e := range w.dep.out[from] {
 					if ci, ok := component[e.to]; ok && ci == i {
-						anchors[i] = &streamWaitEdge{from: from, to: e.to, reason: e.keys[0]}
+						anchors[i] = &streamWaitEdge{from: from, to: e.to, reason: e.label}
 						break
 					}
 				}
@@ -324,7 +320,7 @@ func (w *streamWaitGraph) witness(comp []int, anchor *streamWaitEdge, kind strin
 			if _, seen := prev[e.to]; !members[e.to] || seen {
 				continue
 			}
-			prev[e.to] = streamWaitEdge{from: v, to: e.to, reason: e.keys[0]}
+			prev[e.to] = streamWaitEdge{from: v, to: e.to, reason: e.label}
 			queue = append(queue, e.to)
 		}
 	}

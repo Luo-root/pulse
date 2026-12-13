@@ -16,7 +16,7 @@ func (ws *writeSet) collectUnopenedSubSources(outputs []liveSubOutput, bound map
 		external[source] = struct{}{}
 	}
 	for _, output := range outputs {
-		source, state, _, _ := output.child.view(external)
+		source, state, _, _ := output.child.view(external, false)
 		if source == nil || state != slotPending {
 			continue
 		}

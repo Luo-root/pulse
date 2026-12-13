@@ -328,8 +328,10 @@ func (g *Graph) topologyAtLocked(at string, chain mountChain, capacity int, stre
 // topologyTemplate 只存一层定义的形状和静态诊断。挂载路径、子视图及流诊断按查询组装。
 // cycles 独立保存，因为是否采用本层普通 DAG 判据取决于整树的流模型。
 type topologyTemplate struct {
-	local  Topology
-	cycles []error
+	local    Topology
+	cycles   []error
+	nodeKeys int
+	edgeKeys int
 }
 
 func (g *Graph) buildTopologyLocked(checkCycles bool) *topologyTemplate {
@@ -353,6 +355,7 @@ func (g *Graph) buildTopologyLocked(checkCycles bool) *topologyTemplate {
 	}
 	t := &result.local
 	for i, n := range g.nodes {
+		result.nodeKeys += len(n.requires) + len(n.provides)
 		t.Nodes[i] = NodeShape{
 			ID: n.id, Description: n.desc,
 			Requires: g.keyShapes(n.requires, true), Provides: g.keyShapes(n.provides, false),
@@ -360,11 +363,21 @@ func (g *Graph) buildTopologyLocked(checkCycles bool) *topologyTemplate {
 			Binds: bindShapes(n.binds),
 		}
 		for _, e := range d.in[i] {
+			result.edgeKeys += len(e.keys)
 			// 推导图只供本次构造，键切片随边移交给视图模板。
 			t.Edges = append(t.Edges, EdgeShape{From: g.nodes[e.from].id, To: n.id, Keys: e.keys})
 		}
 	}
 	return result
+}
+
+// 同一份视图的键集中分配。每组的容量止于自己的末尾，追加时不会覆盖下一组。
+type viewBuffer[T any] []T
+
+func (b *viewBuffer[T]) take(n int) []T {
+	group := (*b)[:n:n]
+	*b = (*b)[n:]
+	return group
 }
 
 func (p *topologyTemplate) cloneLocal() Topology {
@@ -373,34 +386,38 @@ func (p *topologyTemplate) cloneLocal() Topology {
 	t.Graph.OutPorts = slices.Clone(t.Graph.OutPorts)
 	t.Order = slices.Clone(t.Order)
 	t.Nodes = slices.Clone(t.Nodes)
+	keys := make(viewBuffer[KeyShape], p.nodeKeys)
 	for i := range t.Nodes {
 		n := &t.Nodes[i]
-		n.Requires = slices.Clone(n.Requires)
-		n.Provides = slices.Clone(n.Provides)
+		n.Requires = keys.take(len(n.Requires))
+		n.Provides = keys.take(len(n.Provides))
+		copy(n.Requires, p.local.Nodes[i].Requires)
+		copy(n.Provides, p.local.Nodes[i].Provides)
 		n.Binds = slices.Clone(n.Binds)
 	}
 	t.Edges = slices.Clone(t.Edges)
+	labels := make(viewBuffer[string], p.edgeKeys)
 	for i := range t.Edges {
-		t.Edges[i].Keys = slices.Clone(t.Edges[i].Keys)
+		t.Edges[i].Keys = labels.take(len(t.Edges[i].Keys))
+		copy(t.Edges[i].Keys, p.local.Edges[i].Keys)
 	}
 	t.Problems = slices.Clone(t.Problems)
 	return t
 }
 
-// keyShapes 把一组键指纹翻成公开形状。sourced 为真时填来源（Requires / InPorts
-// 需要，快照 Inputs 同样复用）——表里没有这条 Key 就是「没有来源」，不是零值落表。
-//
-// 来源两条路：**谁会写它**（外部 `Seed` / 某个节点 `Provides`）优先；没人写就看它是不是
-// 声明过的入口（`DeclareInput`）→ `SourceInput`。端口**不落** producer 表（那张表回答
-// 「谁会写这条槽」，端口回答「这张图接受什么」），所以必须两步问，不能只看表。
+// 拓扑与快照共用键的类型和来源。仅为输入查询来源，调用方持 g.mu。
+func (g *Graph) keyShape(k keyRef, sourced bool) KeyShape {
+	shape := KeyShape{Name: k.name, Type: keyTypeTag(k.typ, false)}
+	if sourced {
+		shape.From = publicSource(g.sourceOfLocked(k))
+	}
+	return shape
+}
+
 func (g *Graph) keyShapes(refs []keyRef, sourced bool) []KeyShape {
-	out := make([]KeyShape, 0, len(refs))
-	for _, k := range refs {
-		ks := KeyShape{Name: k.name, Type: keyTypeTag(k.typ, false)}
-		if sourced {
-			ks.From = publicSource(g.sourceOfLocked(k))
-		}
-		out = append(out, ks)
+	out := make([]KeyShape, len(refs))
+	for i, k := range refs {
+		out[i] = g.keyShape(k, sourced)
 	}
 	return out
 }
@@ -411,10 +428,10 @@ type depIn struct {
 	keys []string
 }
 
-// depOut 是「这个上游喂了谁」：下游节点 + 中间那几条 Key。
+// 出边只需记录环见证用的第一个键名或等待原因。完整键序由入边持有。
 type depOut struct {
-	to   int
-	keys []string
+	to    int
+	label string
 }
 
 // depGraph 是「谁喂谁」的唯一一份推导。
@@ -438,34 +455,29 @@ type depGraph struct {
 // 的节点会让「不是节点提供的那条键」凭空多出一条边和一个不存在的环（旧实现就是
 // 这么错的）。
 func (g *Graph) depGraphLocked() depGraph {
-	index := make(map[string]int, len(g.nodes))
-	for i, n := range g.nodes {
-		index[n.id] = i
-	}
-
 	d := depGraph{
 		in:  make([][]depIn, len(g.nodes)),
 		out: make([][]depOut, len(g.nodes)),
 	}
-	slot := make(map[[2]int]int) // (上游, 下游) → 在 in[下游] 里的下标
 	for ci, n := range g.nodes {
+		// 只在当前下游的 Requires 内按上游去重，扫描结束即可释放索引。
+		slot := make(map[int]int)
 		for _, k := range n.requires {
 			src := g.producer[k.name]
 			if !src.present() || src.kind != sourceNode {
 				continue // 输入端口 / 没人提供（后者由 problemsSourcesLocked 拦下）
 			}
-			pi, ok := index[src.nodeID]
+			pi, ok := g.nodeIDs[src.nodeID]
 			if !ok {
 				continue // 不可能：登记进来源表的节点一定在 index 里
 			}
-			pair := [2]int{pi, ci}
-			if j, dup := slot[pair]; dup {
+			if j, dup := slot[pi]; dup {
 				d.in[ci][j].keys = append(d.in[ci][j].keys, k.name)
 				continue // 同一对节点被多条 Requires 依赖：只留一条边
 			}
-			slot[pair] = len(d.in[ci])
+			slot[pi] = len(d.in[ci])
 			d.in[ci] = append(d.in[ci], depIn{from: pi, keys: []string{k.name}})
-			d.out[pi] = append(d.out[pi], depOut{to: ci, keys: []string{k.name}})
+			d.out[pi] = append(d.out[pi], depOut{to: ci, label: k.name})
 		}
 	}
 	return d
@@ -514,18 +526,20 @@ func (d depGraph) order(nodes []*Node) []string {
 //
 // 顺序：Tarjan 的弹出顺序（分量之间反向的拓扑序），由声明序与出边顺序唯一确定。
 func (d depGraph) cyclicSCCs() [][]int {
-	n := len(d.in)
+	// 判环只依赖出边，流等待图也可直接使用这份算法。
+	n := len(d.out)
 	index := make([]int, n)
 	low := make([]int, n)
 	onStack := make([]bool, n)
 	seq := 0
-	var stack []int
+	stack := make([]int, 0, n)
 	var out [][]int
 
 	var strongConnect func(v int)
 	strongConnect = func(v int) {
 		seq++
 		index[v], low[v] = seq, seq
+		base := len(stack)
 		stack = append(stack, v)
 		onStack[v] = true
 		for _, e := range d.out[v] {
@@ -545,21 +559,18 @@ func (d depGraph) cyclicSCCs() [][]int {
 		if low[v] != index[v] {
 			return
 		}
-		var comp []int
-		for {
-			w := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
+		// v 是分量根，入栈后仍留在栈中的顶点恰好构成这个分量。
+		comp := stack[base:]
+		stack = stack[:base]
+		for _, w := range comp {
 			onStack[w] = false
-			comp = append(comp, w)
-			if w == v {
-				break
-			}
 		}
 		if len(comp) >= 2 {
-			out = append(out, comp)
+			slices.Reverse(comp) // 保留原有的出栈顺序和环见证。
+			out = append(out, slices.Clone(comp))
 		}
 	}
-	for v := range d.in {
+	for v := range d.out {
 		if index[v] == 0 {
 			strongConnect(v)
 		}

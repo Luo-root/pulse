@@ -82,6 +82,15 @@ type managedStream[T any] struct {
 	nativeCtx   *RunCtx
 }
 
+func newManagedStream[T any](capacity int) *managedStream[T] {
+	return &managedStream[T]{
+		queue:    make(chan Delivery[T], capacity),
+		done:     make(chan struct{}),
+		capacity: capacity,
+		pending:  make(map[uint64]*managedMessage[T]),
+	}
+}
+
 type managedReaderID struct {
 	exec   *Execution
 	node   string
@@ -136,14 +145,8 @@ func OpenStream[T any](rc *RunCtx, key Key[Stream[T]], opts ...StreamOption) (*S
 		return nil, err
 	}
 	if state == nil {
-		state = &managedStream[T]{
-			sourceKey: ref.name,
-			queue:     make(chan Delivery[T], cfg.buf),
-			changed:   make(chan struct{}),
-			done:      make(chan struct{}),
-			capacity:  cfg.buf,
-			pending:   make(map[uint64]*managedMessage[T]),
-		}
+		state = newManagedStream[T](cfg.buf)
+		state.sourceKey = ref.name
 	}
 	// 端点的早发布由增量流协议确认，普通值仍留在完整链写暂存里。
 	if err := rc.exec.slotOf(ref).resolveValue(Stream[T]{state: state}); err != nil {
@@ -192,7 +195,7 @@ func (w *StreamWriter[T]) Send(value T) error {
 			// 接纳已发生，之后的取消不能把它改报为“没有发送”。
 			return nil
 		}
-		changed := s.changed
+		changed := s.watchLocked()
 		s.mu.Unlock()
 		if err := waitMessageCapacity(w.rc, changed); err != nil {
 			return w.recordFailure(err)
@@ -257,6 +260,7 @@ func (s Stream[T]) receive(rc *RunCtx, branchChanged <-chan struct{}) (Delivery[
 			return delivery, s.state.receiveError(err)
 		}
 		var ok, received bool
+		var changed <-chan struct{}
 		// 队列、失败和下一次通知同眼采样，避免失败发生在检查后、入睡前。
 		// 已排队的交付仍优先；生产结束后也允许显式 Nack 沿原队列重投。
 		s.state.mu.Lock()
@@ -264,13 +268,12 @@ func (s Stream[T]) receive(rc *RunCtx, branchChanged <-chan struct{}) (Delivery[
 		case delivery, ok = <-s.state.queue:
 			received = true
 		default:
+			if err := s.state.err; err != nil {
+				s.state.mu.Unlock()
+				return Delivery[T]{}, managedReceiveFailure(err)
+			}
+			changed = s.state.watchLocked()
 		}
-		if !received && s.state.err != nil {
-			err := s.state.err
-			s.state.mu.Unlock()
-			return Delivery[T]{}, managedReceiveFailure(err)
-		}
-		changed := s.state.changed
 		s.state.mu.Unlock()
 		var err error
 		if !received {
@@ -457,16 +460,15 @@ func (s Stream[T]) checkReader(rc *RunCtx, operation string) error {
 	}
 	// 挂载接线可改键名，权限依本 RunCtx 声明的真实槽来源判断；
 	// 不能凭名字放行别次 Execution 的同名端点。
-	for _, ref := range rc.allowed {
-		if ref.typ != reflect.TypeFor[Stream[T]]() {
-			continue
-		}
-		st, raw := rc.exec.slotOf(ref).snapshot()
-		if endpoint, ok := raw.(Stream[T]); st == slotReady && ok && endpoint.state == s.state {
-			if err := rc.must(ref, false); err != nil {
-				return err
+	for _, keys := range [][]keyRef{rc.node.requires, rc.node.provides} {
+		for _, ref := range keys {
+			if ref.typ != reflect.TypeFor[Stream[T]]() {
+				continue
 			}
-			return rc.streams.classifyFailure(s.state.ensureCheckpoint(rc.Context()))
+			st, raw := rc.exec.slotOf(ref).snapshot()
+			if endpoint, ok := raw.(Stream[T]); st == slotReady && ok && endpoint.state == s.state {
+				return rc.streams.classifyFailure(s.state.ensureCheckpoint(rc.Context()))
+			}
 		}
 	}
 	return fmt.Errorf("pulse: %s on node %q: stream is not a declared endpoint of this execution: %w", operation, rc.NodeID(), fault.ErrUndeclared)
@@ -604,9 +606,19 @@ func (s Stream[T]) pulseReaderFinished(rc *RunCtx, err error) error {
 	return cause
 }
 
+// watchLocked 在判定需要等待的同一把锁内登记，所有等待者共享下一次状态变化。
+func (s *managedStream[T]) watchLocked() <-chan struct{} {
+	if s.changed == nil {
+		s.changed = make(chan struct{})
+	}
+	return s.changed
+}
+
 func (s *managedStream[T]) signalLocked() {
-	close(s.changed)
-	s.changed = make(chan struct{})
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
 	// 槽中已有通知时，Tee 会在下一轮一起重读所有分支状态。
 	if s.teeChanged != nil {
 		select {

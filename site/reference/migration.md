@@ -145,6 +145,8 @@ Seed、SkipSeed 和按名称提供输入的两个入口，其第一个参数都�
 
 ## 迁移观测、结果与重试
 
+多层挂载的 `Site.Execution` 现在每层只追加当前步骤与序号。例如 `root#1/a#2/a/b#3` 变为 `root#1/a#2/b#3`。日志和指标按执行 ID 区分实例，挂载位置直接读取 `Site.Path`（此例为 `a/b`）。持久运行按 Durable 的 RunID 关联。
+
 自定义 Observer 的每个回调接收 Site。记录中保留 Execution 与非空 Path，不能只按 Graph 汇总并发运行。宿主每次运行应使用新的 TraceID；通过 WithExecObserver 给本次运行覆盖配置更适合复用定义。
 
 快照位于 Execution，且不包含业务值。静态结构位于 Topology；状态 Mermaid 在 Topology 上传入 WithMermaidSnapshot。宿主结果只读取声明出口，先判断 error，再区分 ready、skipped 和可选透传 pending。跟踪过开发期含值快照的调用方应迁移到 ReadOutput。

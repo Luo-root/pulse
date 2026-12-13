@@ -453,6 +453,11 @@ func TestReadOutputLateOptionalPort(t *testing.T) {
 	readOutputMust(t, g.DeclareOutput(NewPort(early)))
 	e, err := g.NewExecution(readOutputContext(t), Inputs{})
 	readOutputMust(t, err)
+	// 确保同时覆盖已有 pending 槽和从未创建的槽，读取两者都应无副作用。
+	if len(e.slots) != 0 {
+		t.Fatal("未提供的可选进口提前分配了槽位")
+	}
+	e.slotOf(early.asRef())
 	// 执行创建以后、Start 封口之前新增可选透传；本轮还没有它的槽位。
 	readOutputMust(t, g.DeclareInput(NewPort(late)))
 	readOutputMust(t, g.DeclareOutput(NewPort(late)))

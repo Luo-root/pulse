@@ -145,6 +145,8 @@ Build static subtrees at assembly time. Supply per-run values through input port
 
 ## Migrate observation, results, and retry
 
+Each nested execution appends its own mount and sequence to the parent ID. For example, `root#1/a#2/a/b#3` becomes `root#1/a#2/b#3`. Use `Site.Execution` to distinguish instances, `Site.Path` to locate the mount (`a/b` here), and Durable's RunID to correlate a persisted run.
+
 Every custom Observer callback receives Site. Preserve Execution and nonempty Path in records rather than grouping concurrent runs by Graph alone. Give each run a fresh TraceID. WithExecObserver overrides are suitable when reusing a definition.
 
 Snapshots belong to Execution and contain no business values. Static structure belongs to Topology; pass WithMermaidSnapshot to Topology for state diagrams. Hosts read declared outputs only, checking error before ready, skipped, or optional pass-through pending. Callers of transitional value-bearing snapshots should move to ReadOutput.

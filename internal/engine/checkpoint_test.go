@@ -636,7 +636,7 @@ func TestCheckpointHookCancellationDomains(t *testing.T) {
 				request := CheckpointStreamOpen{Site: e.site, Scope: "root", Attempt: "active", NodeID: "work", Key: checkpointKey(key.asRef()), Group: "default", Source: CheckpointStreamSource{ID: "finite", Resumable: true}, Capacity: 1}
 				record, err := streamOpen(host, request)
 				managedTestOK(t, err)
-				stream := checkpointManagedStream[int](1)
+				stream := newManagedStream[int](1)
 				stream.checkpoint = &checkpointStream{exec: e, descriptor: record.Stream}
 				business := errors.New("business failure")
 				invoke := func() error {

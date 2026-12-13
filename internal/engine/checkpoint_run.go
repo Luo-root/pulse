@@ -236,12 +236,10 @@ func (e *Execution) finishCheckpointChain(n *Node, rc *RunCtx, ws *writeSet, roo
 		return lockErr
 	}
 	defer unlock()
-	if normal && rc.streams != nil {
+	if normal {
 		// 等操作门期间读取组可能已经失败；持门后复核，避免把旧的成功采样
 		// 确认后再让 finish 从 sendErr 改判。业务体已退出，不再有本节点写入。
-		rc.streams.mu.Lock()
-		outputs := append([]streamLifecycle(nil), rc.streams.outputs...)
-		rc.streams.mu.Unlock()
+		outputs, _ := rc.streams.snapshot()
 		for _, output := range outputs {
 			if cause := output.failure(); cause != nil {
 				err, reason = e.classifyResult(cause)
