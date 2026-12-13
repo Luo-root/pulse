@@ -145,6 +145,8 @@ Build static subtrees at assembly time. Supply per-run values through input port
 
 ## Migrate observation, results, and retry
 
+`WithMessageRetry` and `RetryPolicy.MessageOption()` stop local retries for engine-classified cancellations and error inspection failures. These errors bypass `RetryIf` even through `%w` wrappers. The previous message path could invoke the handler again and acknowledge the delivery. Independent RPC timeouts remain eligible for retry.
+
 `flow.Snapshot` gains a `Waits` field. Use named fields for literal snapshots, such as `flow.Snapshot{Graph: graph, Nodes: nodes}`. Serializing the full snapshot includes this new field. Opt in to wait tracking with `flow.WithExecWaitTracking()`.
 
 Each nested execution appends its own mount and sequence to the parent ID. For example, `root#1/a#2/a/b#3` becomes `root#1/a#2/b#3`. Use `Site.Execution` to distinguish instances, `Site.Path` to locate the mount (`a/b` here), and Durable's RunID to correlate a persisted run.

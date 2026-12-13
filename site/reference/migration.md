@@ -145,6 +145,8 @@ Seed、SkipSeed 和按名称提供输入的两个入口，其第一个参数都�
 
 ## 迁移观测、结果与重试
 
+`WithMessageRetry` 与 `RetryPolicy.MessageOption()` 收到带有引擎取消来源的错误或错误检查异常时，立即停止本地重试并保留失败。即使经 `%w` 包装，这两类错误也会跳过 `RetryIf`。原先消息路径可能再次调用业务并确认交付。独立 RPC 超时仍可按策略重试。
+
 `flow.Snapshot` 增加了 `Waits` 字段。手工构造快照请使用具名字段，如 `flow.Snapshot{Graph: graph, Nodes: nodes}`。直接序列化整个快照会多出该字段。运行时通过 `flow.WithExecWaitTracking()` 选择开启等待跟踪。
 
 多层挂载的 `Site.Execution` 现在每层只追加当前步骤与序号。例如 `root#1/a#2/a/b#3` 变为 `root#1/a#2/b#3`。日志和指标按执行 ID 区分实例，挂载位置直接读取 `Site.Path`（此例为 `a/b`）。持久运行按 Durable 的 RunID 关联。

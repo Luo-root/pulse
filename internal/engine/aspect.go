@@ -252,7 +252,7 @@ func (p RetryPolicy) Aspect() Aspect {
 					return o.attempt(AspectAttemptFinished, a, "", err, start)
 				}
 				err = o.attempt(AspectAttemptFinished, a, "", err, start)
-				if isCheckpointFailure(err) || isExecutionCancellation(err) || isErrorInspectionFailure(err) || rc.ctx.Err() != nil {
+				if isCheckpointFailure(err) || rc.ctx.Err() != nil {
 					return err
 				}
 				delay, stop := p.next(i, err)

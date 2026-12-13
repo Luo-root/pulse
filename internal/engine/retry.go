@@ -42,9 +42,10 @@ func (p RetryPolicy) checkCheckpoint(e *Execution) error {
 	return nil
 }
 
-// next 的调用方已经处理成功、跳过、可靠错误和取消。attempt 从 1 开始。
+// next 的调用方已经处理成功、跳过、可靠错误和当前域的取消。attempt 从 1 开始。
 func (p RetryPolicy) next(attempt int, err error) (time.Duration, error) {
-	if attempt >= p.Attempts {
+	// 内层执行的取消或错误检查失败即使被业务包裹，也不能进入下一次尝试。
+	if attempt >= p.Attempts || isExecutionCancellation(err) || isErrorInspectionFailure(err) {
 		return 0, err
 	}
 	if p.RetryIf != nil {
@@ -52,15 +53,8 @@ func (p RetryPolicy) next(attempt int, err error) (time.Duration, error) {
 			// 消息处理已给独立的 RPC 取消错误标记来源。筛选器看业务回调的
 			// 原因，提前停止时仍返回带来源的错误，沿用执行终态分类。
 			cause := err
-			switch classified := err.(type) {
-			case *executionFailure:
+			if classified, ok := err.(*executionFailure); ok {
 				cause = classified.cause
-			case *executionCancellation:
-				return err
-			case *nodePanicError:
-				if classified.inspection {
-					return err
-				}
 			}
 			if !p.RetryIf(cause) {
 				return err

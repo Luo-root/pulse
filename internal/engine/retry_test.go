@@ -179,6 +179,38 @@ func TestRetryPolicyNestedBudgets(t *testing.T) {
 	}
 }
 
+func TestRetryPolicyMessageTerminalError(t *testing.T) {
+	for _, cause := range []error{
+		&executionCancellation{cause: context.Canceled},
+		&nodePanicError{inspection: true, value: "error"},
+	} {
+		for _, mode := range []string{"legacy", "default", "allow"} {
+			t.Run(fmt.Sprintf("%T/%s", cause, mode), func(t *testing.T) {
+				f := newMessageTestFixture(t, 1)
+				calls, decisions := 0, 0
+				policy := RetryPolicy{Attempts: 2}
+				if mode == "allow" {
+					policy.RetryIf = func(error) bool { decisions++; return true }
+				}
+				option := policy.MessageOption()
+				if mode == "legacy" {
+					option = WithMessageRetry(2, 0)
+				}
+				err := HandleMessage(f.rc, f.delivery(t, 42), func(*RunCtx, int) error {
+					calls++
+					if calls == 1 {
+						return fmt.Errorf("内层执行: %w", cause)
+					}
+					return nil
+				}, option)
+				if !errors.Is(err, cause) || calls != 1 || decisions != 0 || f.input.Snapshot().AckedThrough != 0 {
+					t.Fatalf("终止错误被重试或确认，调用 %d，决策 %d，结果 %v，状态 %+v", calls, decisions, err, f.input.Snapshot())
+				}
+			})
+		}
+	}
+}
+
 func TestRetryPolicyMessageRPCError(t *testing.T) {
 	f := newMessageTestFixture(t, 1)
 	cause := fmt.Errorf("远端超时: %w", context.DeadlineExceeded)
