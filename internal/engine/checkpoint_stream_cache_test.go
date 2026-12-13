@@ -1107,7 +1107,7 @@ func TestCheckpointRestoredChildCancellationDomain(t *testing.T) {
 				},
 			}
 			var err error
-			e, err = root.NewExecution(ctx, Inputs{}, WithExecCheckpoint("root", hooks), WithExecObserver(observer))
+			e, err = root.NewExecution(ctx, Inputs{}, WithExecCheckpoint("root", hooks), WithExecObserver(observer), WithExecWaitTracking())
 			messageTestOK(t, err)
 			defer e.Cancel()
 			messageTestOK(t, e.Start())
@@ -1153,6 +1153,9 @@ func TestCheckpointRestoredChildCancellationDomain(t *testing.T) {
 						t.Fatal(ctx.Err())
 					}
 					runtime.Gosched()
+				}
+				if waits := e.Snapshot().Waits; len(waits) != 1 || waits[0].Reason != WaitCheckpoint || waits[0].Target != "open stream" || waits[0].NodeID != "" {
+					t.Errorf("子图终止后根应仍在等待已接纳的 Open，实际为 %+v", waits)
 				}
 				releaseOnce.Do(func() { close(release) })
 				err = waitCheckpointSignal(t, ctx, result)

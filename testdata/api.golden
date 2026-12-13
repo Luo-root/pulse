@@ -453,6 +453,7 @@ const SlotStateSkipped engine.SlotState = "skipped"
 type Snapshot = engine.Snapshot struct (comparable=false)
     field Graph GraphState
     field Nodes []NodeState
+    field Waits []WaitState
 type Source = engine.Source struct (comparable=true)
     field Kind SourceKind
     field NodeID string
@@ -509,12 +510,25 @@ type ValidationReport = engine.ValidationReport struct (comparable=false)
     field Warnings []error
     func (ValidationReport) Err() error
 func WaitAll(rc *RunCtx, keys ...KeyRef) error
+const WaitCheckpoint engine.WaitReason = "checkpoint"
+const WaitInput engine.WaitReason = "input"
+const WaitQuota engine.WaitReason = "quota"
+type WaitReason = engine.WaitReason string
+const WaitRetry engine.WaitReason = "retry"
+type WaitState = engine.WaitState struct (comparable=true)
+    field NodeID string
+    field Reason WaitReason
+    field Target string
+    field Since time.Time
+const WaitStreamCapacity engine.WaitReason = "stream_capacity"
+const WaitStreamMessage engine.WaitReason = "stream_message"
 func WithAspects(as ...Aspect) Option
 func WithBuffer(n int) StreamOption
 func WithExecAspects(as ...Aspect) ExecOption
 func WithExecCheckpoint(scope string, hooks CheckpointHooks) ExecOption
 func WithExecMaxRunning(n int) ExecOption
 func WithExecObserver(o Observer) ExecOption
+func WithExecWaitTracking() ExecOption
 func WithMaxRunning(n int) Option
 func WithMermaidSnapshot(s *Snapshot) MermaidOption
 func WithMessageHandling(opts ...MessageOption) StreamOption

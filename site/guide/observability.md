@@ -148,7 +148,35 @@ fmt.Println(g.Topology().Mermaid(flow.WithMermaidSnapshot(progress)))
 
 `Topology` 包含完整声明端口、节点、绑定、静态子树和 `Problems`。读取不会封闭定义；它在尚未完成装配时也能返回问题列表。Mermaid 的结构来自 Topology，没有快照时不叠加运行状态。
 
-快照中的节点按声明顺序排列。waiting 节点如果还有 pending 输入，就是在等数据；全部输入已到达时，是在等进入业务体的机会，可能受额度或切面影响。不能据此断言它正处于某个特定队列。
+快照中的节点按声明顺序排列。`waiting` 和 `running` 表达生命周期。要查实际等待，在创建执行时启用 `flow.WithExecWaitTracking()`。该选项默认关闭，开启后引擎在等待区间内记录开始时间和目标，解除时删除。
+
+```go
+exec, err := g.NewExecution(ctx, in, flow.WithExecWaitTracking())
+if err != nil {
+    return err
+}
+if err := exec.Start(); err != nil {
+    return err
+}
+snapshot := exec.Snapshot()
+for _, w := range snapshot.Waits {
+    fmt.Println(snapshot.Graph.Path, w.NodeID, w.Reason, w.Target, w.Since)
+}
+return exec.Wait()
+```
+
+| `Reason` | `Target` 与解释 |
+| --- | --- |
+| `input` | 正在等待到达的键，包括跳过通知 |
+| `quota` | 获取业务额度或流等待后的重新排队，目标为空 |
+| `stream_capacity` | 等待发送容量的流来源键 |
+| `stream_message` | 等待交付或流终态的来源键 |
+| `retry` | `node` 或 `message` 正在退避 |
+| `checkpoint` | 正在执行的检查点操作名，包含同步调用的整个区间。共享 `open stream` 和 `commit message` 记录在根快照中，`NodeID` 为空 |
+
+等待按开始时间排列。子执行继承跟踪选项，从挂载节点的 `Child.Snapshot()` 查看该层路径和等待。业务内部 I/O、用户自写的 `select` 和任意切面内部阻塞由业务自己报告。快照可能恰好错过短暂的等待，空列表也可能表示跟踪关闭。
+
+流读写等待覆盖节点的受管发送与接收。排查 `Wait` 收尾时，还要单独检查宿主订阅的接收与未确认义务，以及可靠子图透传时尚未确定的来源。这些等待可能出现在 `Waits` 为空的执行里。
 
 快照不是所有层和槽位在同一瞬间的原子采样，也不包含业务值。running 节点可能已有 ready 输出，其余输出仍 pending。Retry 中未发布的暂存不出现在快照中。
 

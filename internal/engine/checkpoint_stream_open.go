@@ -60,7 +60,7 @@ type checkpointStreamAttempt struct {
 }
 
 func (e *Execution) openCheckpointStream(ctx, control context.Context, request CheckpointStreamOpen) (record CheckpointStreamRecord, err error) {
-	err = e.callCheckpoint(ctx, control, "open stream", func(ctx context.Context) error {
+	err = e.callCheckpoint(ctx, control, "", "open stream", func(ctx context.Context) error {
 		var err error
 		record, err = e.checkpoint.hooks.StreamHooks.Open(ctx, request)
 		if err != nil {
@@ -102,6 +102,7 @@ func openManagedStreamCheckpoint[T any](rc *RunCtx, ref keyRef, cfg streamConfig
 	} else {
 		cached = &checkpointStreamCache{}
 		s = newManagedStream[T](cfg.buf)
+		s.sourceKey = ref.name
 		s.checkpoint = &checkpointStream{exec: rc.exec, descriptor: declaration, request: &request, cached: cached}
 		cached.endpoint = Stream[T]{state: s}
 		if failure.streams == nil {
@@ -173,6 +174,7 @@ func (Stream[T]) pulseRestoreCheckpoint(e *Execution, descriptor CheckpointStrea
 		return endpoint
 	}
 	s := newManagedStream[T](descriptor.Capacity)
+	s.sourceKey = descriptor.ID.Key
 	s.checkpoint = &checkpointStream{exec: e, descriptor: descriptor, restore: true, cached: cached}
 	if descriptor.Terminal == StreamFailed {
 		// 集成层已验证并确认来源根失败。历史别名只恢复只读失败端点，

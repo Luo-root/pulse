@@ -231,13 +231,24 @@ func newLimiter(n int) *limiter {
 // select 会随机挑一个分支，少了这一眼就会在取消之后仍进入 Run（实测这条路径
 // 并不罕见）。留给调用方的名额不该用在一个已取消的节点上。
 func (l *limiter) acquire(ctx context.Context) error {
+	return l.acquireFor(ctx, nil)
+}
+
+func (l *limiter) acquireFor(ctx context.Context, owner *RunCtx) error {
 	if l == nil {
 		return nil
 	}
 	select {
 	case l.sem <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	default:
+		if owner != nil {
+			defer owner.beginWait(WaitQuota, "")()
+		}
+		select {
+		case l.sem <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		<-l.sem // 放回名额
@@ -268,6 +279,7 @@ func (l *limiter) capacity() int {
 type runLease struct {
 	mu    sync.Mutex
 	pool  *limiter
+	owner *RunCtx // 仅开启等待跟踪时设置，Fork 共享节点身份。
 	state leaseState
 }
 
@@ -288,7 +300,7 @@ func (l *runLease) acquire(ctx context.Context) error {
 	}
 	l.state = leaseAcquiring
 	l.mu.Unlock()
-	err := l.pool.acquire(ctx)
+	err := l.pool.acquireFor(ctx, l.owner)
 	l.mu.Lock()
 	if err != nil {
 		l.state = leaseIdle
@@ -335,7 +347,7 @@ func (l *runLease) resume(ctx context.Context) error {
 	}
 	l.state = leaseAcquiring
 	l.mu.Unlock()
-	err := l.pool.acquire(ctx)
+	err := l.pool.acquireFor(ctx, l.owner)
 	l.mu.Lock()
 	if err != nil {
 		l.state = leaseParked

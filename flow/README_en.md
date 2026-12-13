@@ -94,6 +94,10 @@ func run(ctx context.Context) error {
 | Managed stream checkpoints | `CheckpointStreamHooks` provides persistence boundaries for managed streams. [Protocol and records](../internal/engine/checkpoint_stream.go) · [Shared Open and endpoint recovery](../internal/engine/checkpoint_stream_open.go) · [Send, acknowledgement, and completion](../internal/engine/checkpoint_stream_io.go) · [Message attempts and commit](../internal/engine/checkpoint_message.go) |
 | Events and queries | `Observer` receives lifecycle events and `AspectObserver` receives aspect events. `Graph.Topology` exposes the static graph and `Topology.Mermaid` renders it. `Execution.Snapshot` reads progress and `ReadOutput` reads declared outlets. [Events](../internal/engine/observer.go) · [Topology](../internal/engine/topology.go) · [Rendering](../internal/engine/mermaid.go) · [Snapshots and outputs](../internal/engine/snapshot.go) |
 
+## Inspect waits
+
+Pass `flow.WithExecWaitTracking()` when creating an execution and inspect `exec.Snapshot().Waits`. Each entry has a `NodeID`, `Reason`, `Target`, and `Since`. A `running` producer with `stream_capacity` is waiting for room to send. Children inherit the option. Inspect each mount through `Child.Snapshot()`. Tracking is off by default. [Reasons and scope](../site/en/guide/observability.md)
+
 ## Dynamic assembly and type identity
 
 `KeyRef` is the public alias for an opaque key reference. Obtain dependency lists from typed keys with `Requires` and `Provides`, or resolve dynamic declarations with `Registry.ResolveKey` and `Registry.KeyRefs`. Use valid references with `PortRef`, `InRef`, and `OutRef`. A zero reference cannot declare a port.

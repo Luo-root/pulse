@@ -197,7 +197,7 @@ func (w *StreamWriter[T]) Send(value T) error {
 		}
 		changed := s.watchLocked()
 		s.mu.Unlock()
-		if err := waitMessageCapacity(w.rc, changed); err != nil {
+		if err := waitMessageCapacity(w.rc, changed, s.sourceKey); err != nil {
 			return w.recordFailure(err)
 		}
 	}
@@ -278,6 +278,7 @@ func (s Stream[T]) receive(rc *RunCtx, branchChanged <-chan struct{}) (Delivery[
 		var err error
 		if !received {
 			err = rc.waitStream(func(ctx context.Context) error {
+				defer rc.beginWait(WaitStreamMessage, s.state.sourceKey)()
 				select {
 				case delivery, ok = <-s.state.queue:
 					received = true
@@ -526,12 +527,8 @@ func (s *managedStream[T]) admitReader(id managedReaderID, compete string, finis
 func (s *managedStream[T]) checkReaderGroupLocked(id managedReaderID, finishing bool) (int, error) {
 	exited, member := s.readers[id]
 	if !member {
-		source := s.sourceKey
-		if s.checkpoint != nil {
-			source = s.checkpoint.descriptor.ID.Key
-		}
 		return len(s.readers), fmt.Errorf("pulse: managed stream %q has independent readers %s and %s; use TeeStream to broadcast or one FanOut group to compete",
-			source, s.firstReader, id)
+			s.sourceKey, s.firstReader, id)
 	}
 	if exited && !finishing {
 		return len(s.readers), fmt.Errorf("pulse: stream reader %q has already finished", id.node)

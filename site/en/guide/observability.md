@@ -148,7 +148,35 @@ fmt.Println(g.Topology().Mermaid(flow.WithMermaidSnapshot(progress)))
 
 Topology includes all declared ports, nodes, binds, the static child tree, and `Problems`. Reading does not seal definitions and can report problems during incomplete assembly. Mermaid derives its structure from Topology and adds no execution state without a snapshot.
 
-Snapshot nodes follow declaration order. A waiting node with pending inputs is waiting for data. If all inputs arrived, it is waiting for a chance to enter its body, possibly due to quota or aspects. This does not identify a specific queue.
+Snapshot nodes follow declaration order. `waiting` and `running` are lifecycle states. Pass `flow.WithExecWaitTracking()` to inspect actual waits. Tracking is off by default. When enabled the engine records a target and start time during each wait and removes the entry on return.
+
+```go
+exec, err := g.NewExecution(ctx, in, flow.WithExecWaitTracking())
+if err != nil {
+    return err
+}
+if err := exec.Start(); err != nil {
+    return err
+}
+snapshot := exec.Snapshot()
+for _, w := range snapshot.Waits {
+    fmt.Println(snapshot.Graph.Path, w.NodeID, w.Reason, w.Target, w.Since)
+}
+return exec.Wait()
+```
+
+| `Reason` | Meaning and `Target` |
+| --- | --- |
+| `input` | Key awaiting a value or a skip |
+| `quota` | Acquiring a permit, including after a stream wait. The target is empty |
+| `stream_capacity` | Source key of a stream waiting for send capacity |
+| `stream_message` | Source key awaiting a delivery or stream termination |
+| `retry` | `node` or `message` backoff |
+| `checkpoint` | Operation name for the duration of a synchronous checkpoint call. Shared `open stream` and `commit message` calls appear in the root snapshot with an empty `NodeID` |
+
+Entries follow start time. Children inherit the option. Inspect `Child.Snapshot()` for each mount's path and waits. Instrument application I/O, custom `select` blocks and custom aspect code in the application. A sample can miss short waits and a disabled tracker also yields an empty list.
+
+Stream wait entries cover managed sends and receives by nodes. When investigating `Wait`, also check host subscription receives, outstanding host acknowledgements and unresolved sources during checkpointed child pass-through. These can be outstanding even with an empty `Waits` list.
 
 A snapshot is not an atomic sample of every layer and slot, and it contains no business values. A running node may have ready outputs while others remain pending. Unpublished Retry staging does not appear in snapshots.
 

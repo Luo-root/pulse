@@ -145,6 +145,8 @@ Seed、SkipSeed 和按名称提供输入的两个入口，其第一个参数都�
 
 ## 迁移观测、结果与重试
 
+`flow.Snapshot` 增加了 `Waits` 字段。手工构造快照请使用具名字段，如 `flow.Snapshot{Graph: graph, Nodes: nodes}`。直接序列化整个快照会多出该字段。运行时通过 `flow.WithExecWaitTracking()` 选择开启等待跟踪。
+
 多层挂载的 `Site.Execution` 现在每层只追加当前步骤与序号。例如 `root#1/a#2/a/b#3` 变为 `root#1/a#2/b#3`。日志和指标按执行 ID 区分实例，挂载位置直接读取 `Site.Path`（此例为 `a/b`）。持久运行按 Durable 的 RunID 关联。
 
 自定义 Observer 的每个回调接收 Site。记录中保留 Execution 与非空 Path，不能只按 Graph 汇总并发运行。宿主每次运行应使用新的 TraceID；通过 WithExecObserver 给本次运行覆盖配置更适合复用定义。

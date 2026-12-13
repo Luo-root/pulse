@@ -167,6 +167,7 @@ func HandleMessage[T any](rc *RunCtx, delivery Delivery[T], fn func(*RunCtx, T) 
 		}
 		if cfg.delay > 0 {
 			if waitErr := rc.waitStream(func(ctx context.Context) error {
+				defer rc.beginWait(WaitRetry, "message")()
 				timer := time.NewTimer(cfg.delay)
 				defer timer.Stop()
 				select {
@@ -275,6 +276,7 @@ func stageMessageValue[T any](rc *RunCtx, s *managedStream[T], value T) (bool, e
 }
 
 type messageBatch interface {
+	sourceKey() string
 	streamLock() streamLock
 	readyLocked() (<-chan struct{}, error)
 	acceptsMessageLocked() bool
@@ -289,6 +291,8 @@ type messageOutput[T any] struct {
 }
 
 func (b *messageOutput[T]) streamLock() streamLock { return b.stream.streamLock() }
+
+func (b *messageOutput[T]) sourceKey() string { return b.stream.sourceKey }
 
 func (b *messageOutput[T]) productionErrorLocked() error {
 	status, cause := b.stream.sendStatusLocked()
@@ -340,8 +344,9 @@ func (b *messageOutput[T]) publishLocked() {
 	}
 }
 
-func waitMessageCapacity(rc *RunCtx, changed <-chan struct{}) error {
+func waitMessageCapacity(rc *RunCtx, changed <-chan struct{}, key string) error {
 	return rc.waitStream(func(ctx context.Context) error {
+		defer rc.beginWait(WaitStreamCapacity, key)()
 		select {
 		case <-changed:
 			return ctx.Err()
@@ -351,7 +356,7 @@ func waitMessageCapacity(rc *RunCtx, changed <-chan struct{}) error {
 	})
 }
 
-func (m *messageAttempt) waitCapacity(rc *RunCtx, changed <-chan struct{}, input messageConfirmation) error {
+func (m *messageAttempt) waitCapacity(rc *RunCtx, changed <-chan struct{}, input messageConfirmation, key string) error {
 	m.input.Lock()
 	if !input.activeLocked() {
 		m.input.Unlock()
@@ -360,6 +365,7 @@ func (m *messageAttempt) waitCapacity(rc *RunCtx, changed <-chan struct{}, input
 	inputChanged := input.messageChangedLocked()
 	m.input.Unlock()
 	return rc.waitStream(func(ctx context.Context) error {
+		defer rc.beginWait(WaitStreamCapacity, key)()
 		select {
 		case <-changed:
 			return ctx.Err()
@@ -393,7 +399,7 @@ func (m *messageAttempt) commit(rc *RunCtx, input messageConfirmation) error {
 				return err
 			}
 			if changed != nil {
-				if err := m.waitCapacity(rc, changed, input); err != nil {
+				if err := m.waitCapacity(rc, changed, input, batch.sourceKey()); err != nil {
 					return err
 				}
 			}
@@ -402,9 +408,7 @@ func (m *messageAttempt) commit(rc *RunCtx, input messageConfirmation) error {
 		if err != nil || changed == nil {
 			return err
 		}
-		if err := m.waitCapacity(rc, changed, input); err != nil {
-			return err
-		}
+		// 预检后容量再次变化，回到逐批检查，按真实阻塞的输出等待。
 	}
 }
 

@@ -196,7 +196,7 @@ func newRunCtx(e *Execution, n *Node, parent context.Context) *RunCtx {
 	if e.checkpoint != nil {
 		control, controlCancel = context.WithCancel(e.controlCtx)
 	}
-	return &RunCtx{
+	rc := &RunCtx{
 		exec:          e,
 		node:          n,
 		ctx:           ctx,
@@ -207,6 +207,10 @@ func newRunCtx(e *Execution, n *Node, parent context.Context) *RunCtx {
 		streams:       &nodeStreams{exec: e, ctx: ctx},
 		lease:         &runLease{pool: e.lim},
 	}
+	if e.waits != nil {
+		rc.lease.owner = rc
+	}
+	return rc
 }
 
 // beginAdvance 是**推进闸**：同一个节点执行上下文里，`next()` 只允许成功推进一次。
@@ -411,7 +415,7 @@ func getRef(rc *RunCtx, ref keyRef) (any, error) {
 	if err := rc.must(ref, false); err != nil {
 		return nil, err
 	}
-	v, err := rc.readTarget(ref).wait(rc.ctx)
+	v, err := rc.waitInput(rc.readTarget(ref), ref.name)
 	if err != nil {
 		if err == fault.ErrSkipped {
 			return nil, fault.NoValue(ref.name)
@@ -474,6 +478,24 @@ func skipRef(rc *RunCtx, ref keyRef) error {
 	return rc.writeTarget(ref).resolveSkip()
 }
 
+// waitInput 仅在槽位确实未到达时登记。跨图绑定可能唤醒多次，仍属同一次读取。
+func (rc *RunCtx) waitInput(s *slot, key string) (any, error) {
+	if rc.exec.waits == nil {
+		return s.wait(rc.ctx)
+	}
+	var end func()
+	value, _, err := s.waitArrival(rc.ctx, nil, func(*slot, <-chan struct{}) error {
+		if end == nil {
+			end = rc.beginWait(WaitInput, key)
+		}
+		return nil
+	})
+	if end != nil {
+		end()
+	}
+	return value, err
+}
+
 // awaitAll 阻塞到 keys 全部到达（就绪或跳过），返回其中以跳过到达的名字。
 //
 // 「跳过」是到达的一种，不算这一层的错误——只有取消与未声明才返回 err。
@@ -484,7 +506,7 @@ func awaitAll(rc *RunCtx, keys []keyRef) ([]string, error) {
 		if err := rc.must(k, false); err != nil {
 			return nil, err
 		}
-		_, err := rc.readTarget(k).wait(rc.ctx)
+		_, err := rc.waitInput(rc.readTarget(k), k.name)
 		if err == fault.ErrSkipped {
 			skipped = append(skipped, k.name)
 			continue

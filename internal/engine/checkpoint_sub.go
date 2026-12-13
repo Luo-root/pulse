@@ -109,7 +109,7 @@ func (rc *RunCtx) prepareChildCheckpoint(sub *Execution) (bool, error) {
 	var records []NodeCheckpoint
 	var scopeFailure *fault.CheckpointScopeFailure
 	var nestedPassThrough bool
-	if err := rc.exec.callCheckpoint(rc.ctx, rc.controlCtx, "open child", func(ctx context.Context) error {
+	if err := rc.exec.callCheckpoint(rc.ctx, rc.controlCtx, rc.NodeID(), "open child", func(ctx context.Context) error {
 		var err error
 		records, err = c.hooks.OpenChild(ctx, request)
 		// 只接受本次请求的精确信号。包装错误与 panic 仍锁存为可靠故障。
