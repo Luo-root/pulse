@@ -8,7 +8,7 @@ Pulse 的哨兵、结构化错误及 `NoValue` 定义在 `github.com/Luo-root/pu
 
 | 错误 | 含义 | 下一步 |
 |---|---|---|
-| `ErrUndeclared` | 节点访问未声明键、写非 Provides；宿主读取未声明或类型不符的出口 | 对照 Requires/Provides 或 DeclareOutput，复用正确 Key 对象 |
+| `ErrUndeclared` | 节点访问未声明键、写非 Provides，或宿主读取或订阅未声明、类型不符的出口 | 对照 Requires/Provides 或 DeclareOutput。启动前的 SubscribeStream 传入零值键也匹配此错误 |
 | `ErrConflict` | 一个槽位已经 ready 又写 skipped，或已经 skipped 又写 ready | 每条输出明确一种状态；检查 Only 是否与其他写入混用 |
 | `ErrDuplicateSource` | 同键有两个节点生产，或输入端口与内部生产者冲突。YAML 子图接线也使用该哨兵 | 保留一个来源，为独立结果使用不同键 |
 | `ErrGraphStarted` | 修改已封口的 Graph，或在执行启动后调用 Start、SubscribeStream、RestoreNodes | 在启动前登记订阅和恢复计划。再次运行时创建新的 Execution |
@@ -80,7 +80,7 @@ CheckpointError 保留 Operation 与原始原因。钩子返回错误或 panic �
 | 依赖环或子图组合环 | 调整结构；无 Remove API，已装入的环需要重建定义 |
 | 子入口漏绑、重复绑定或方向/类型错误 | 核对 In/Out/Fix 与子端口 |
 | 流无人消费、多独立读取者、原生额度不足或生命周期环 | 补真实消费者/启动前宿主订阅，使用 TeeStream/FanOut，按原生或受管边界调整额度与完成依赖 |
-| SubscribeStream 的键未声明为受管流根出口、类型不符或为空 | 核对 DeclareOutput，使用同名同类型的键。启动后登记优先返回 ErrGraphStarted |
+| 同一执行在启动前重复订阅同一出口 | 复用第一次返回的订阅。启动后登记优先返回 ErrGraphStarted |
 | ReadOutput 未收尾 | 成功 Start 后 Wait；该错误不是 ErrGraphNotStarted |
 | YAML 装配、注册表或输入解析错误 | 先检查 GraphID、uses、name/type，再检查 resolver 和值类型 |
 | 检查点模式缺 scope/钩子，含 channel，恢复计划不合法 | 修正集成配置、值或恢复集合；启动失败不会部分恢复 |

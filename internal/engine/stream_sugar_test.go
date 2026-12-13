@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -14,6 +15,28 @@ import (
 
 	"github.com/Luo-root/pulse/fault"
 )
+
+func TestStreamSourceRequiresWriter(t *testing.T) {
+	g := mustNew(t, t.Context(), "source")
+	in, out := NewKey[Stream[int]]("in"), NewKey[Stream[int]]("out")
+	sink := func(*RunCtx, int) error { return nil }
+	for _, opt := range []StreamOption{WithStreamSource("orders", true), WithStreamSource("", false)} {
+		for _, err := range []error{
+			ConsumeStream(g, "reader", "", out, sink, opt),
+			Consume(g, "reader", "", NewKey[<-chan int]("native"), sink, opt),
+		} {
+			if err == nil || !strings.Contains(err.Error(), "WithStreamSource") || !strings.Contains(err.Error(), "ProduceStream") {
+				t.Fatalf("source on reader: %v", err)
+			}
+		}
+	}
+	managedTestOK(t, ProduceStream(g, "producer", "", in, func(_ *RunCtx, w *StreamWriter[int]) error {
+		return w.Send(42)
+	}, WithStreamSource("orders", true)))
+	managedTestOK(t, TeeStream(g, "tee", "", in, Keys(out), WithStreamSource("copy", true)))
+	managedTestOK(t, ConsumeStream(g, "reader", "", out, sink))
+	managedTestOK(t, g.Run(t.Context(), Inputs{}))
+}
 
 func TestStreamSugarMessageOptionCopies(t *testing.T) {
 	caller := []MessageOption{WithMessageRetry(2, 0)}

@@ -124,7 +124,7 @@ func OpenStream[T any](rc *RunCtx, key Key[Stream[T]], opts ...StreamOption) (*S
 	if err := rc.must(ref, true); err != nil {
 		return nil, err
 	}
-	if err := rc.Context().Err(); err != nil {
+	if err := rc.exec.contextErr(rc.ctx); err != nil {
 		return nil, err
 	}
 	if rc.exec.slotOf(ref).hasSourceOrArrival() {
@@ -173,7 +173,7 @@ func (w *StreamWriter[T]) Send(value T) error {
 		return w.sendCheckpointValue(value, nil)
 	}
 	for {
-		if err := w.rc.Context().Err(); err != nil {
+		if err := w.rc.exec.contextErr(w.rc.ctx); err != nil {
 			return w.recordFailure(err)
 		}
 		s := w.state
@@ -256,7 +256,7 @@ func (s Stream[T]) receive(rc *RunCtx, branchChanged <-chan struct{}) (Delivery[
 		return delivery, err
 	}
 	for {
-		if err := rc.Context().Err(); err != nil {
+		if err := rc.streamReadErr(); err != nil {
 			return delivery, s.state.receiveError(err)
 		}
 		var ok, received bool
@@ -324,7 +324,7 @@ func (s Stream[T]) Messages(rc *RunCtx) (<-chan Delivery[T], error) {
 	if readers > 1 {
 		return nil, fmt.Errorf("pulse: Messages cannot track delivery ownership for competing FanOut workers; use Receive")
 	}
-	if err := rc.Context().Err(); err != nil {
+	if err := rc.exec.contextErr(rc.ctx); err != nil {
 		return nil, s.state.receiveError(err)
 	}
 	s.state.mu.Lock()

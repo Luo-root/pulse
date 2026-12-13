@@ -451,6 +451,70 @@ type aspectClassificationPanic struct{ value any }
 func (*aspectClassificationPanic) Error() string   { return "diagnostic failure" }
 func (e *aspectClassificationPanic) Unwrap() error { panic(e.value) }
 
+// 跳过和可靠错误检查都能通过，只有取消归因会触发异常。
+type aspectCancelCheckPanic struct{}
+
+func (aspectCancelCheckPanic) Error() string { return "cancel check" }
+func (aspectCancelCheckPanic) Is(target error) bool {
+	if target == context.Canceled {
+		panic("cancel check")
+	}
+	return false
+}
+
+func TestRetryOutcomeIndependentOfObserver(t *testing.T) {
+	for _, checkpoint := range []bool{false, true} {
+		for _, observer := range []string{"none", "empty", "record"} {
+			for _, cause := range []error{errors.New("temporary"), aspectCancelCheckPanic{}} {
+				t.Run(fmt.Sprintf("checkpoint=%t/%s/%T", checkpoint, observer, cause), func(t *testing.T) {
+					ctx := checkpointTestContext(t)
+					g := mustNew(t, ctx, "retry-observer")
+					calls := 0
+					mustAdd(t, g, NewNode("n", "首次失败，第二次成功", nil, nil, func(*RunCtx) error {
+						calls++
+						if calls == 1 {
+							return cause
+						}
+						return nil
+					}, Retry(2, 0)))
+					probe := &checkpointProbe{}
+					trace := &aspectTrace{}
+					var opts []ExecOption
+					if checkpoint {
+						opts = append(opts, WithExecCheckpoint("root", probe.hooks()))
+					}
+					switch observer {
+					case "empty":
+						opts = append(opts, WithExecObserver(ObserverFunc{}))
+					case "record":
+						opts = append(opts, WithExecObserver(trace.observer()))
+					}
+					err := g.Run(ctx, Inputs{}, opts...)
+					_, broken := cause.(aspectCancelCheckPanic)
+					if broken {
+						if !isErrorInspectionFailure(err) || errors.Is(err, cause) || calls != 1 {
+							t.Fatalf("inspection failure: err=%v calls=%d", err, calls)
+						}
+						// 检查异常只确认完整节点的失败，不能先耗掉一次内部业务预算。
+						if checkpoint && (len(probe.commits) != 0 || !reflect.DeepEqual(probe.failures, []string{"attempt-1"})) {
+							t.Fatalf("failures=%v commits=%d", probe.failures, len(probe.commits))
+						}
+					} else if err != nil || calls != 2 || (checkpoint && (len(probe.failures) != 1 || len(probe.commits) != 1)) {
+						t.Fatalf("ordinary retry: err=%v calls=%d failures=%v commits=%d", err, calls, probe.failures, len(probe.commits))
+					}
+					if observer == "record" {
+						events := trace.snapshot()
+						if len(events) < 3 || events[2].Phase != AspectAttemptFinished || events[2].Reason != NodeFailed ||
+							isErrorInspectionFailure(events[2].Err) != broken || (!broken && events[2].Err != cause) {
+							t.Fatalf("first attempt=%+v", events)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestAspectObservationClassificationPanicFinishesAsFailure(t *testing.T) {
 	for _, checkpoint := range []bool{false, true} {
 		for _, observed := range []bool{false, true} {
@@ -838,17 +902,20 @@ func TestAspectObservationCheckpointCursorFacts(t *testing.T) {
 				t.Fatalf("calls=%d want=%d", calls, wantCalls)
 			}
 			starts, retries := 0, 0
+			wantOrigin := AttemptNew
+			if mode == "legacy" {
+				wantOrigin = AttemptUnknown
+			}
 			for _, e := range trace.snapshot() {
+				if e.Attempt != 0 && e.Origin != wantOrigin {
+					t.Fatalf("attempt origin changed: %+v want=%s", e, wantOrigin)
+				}
 				if e.Phase == AspectRetrying {
 					retries++
 				}
 				if e.Phase == AspectAttemptStarted {
 					starts++
-					wantOrigin := AttemptNew
-					if mode == "legacy" {
-						wantOrigin = AttemptUnknown
-					}
-					if e.Attempt != starts || e.Scope == "" || e.ParentScope == "" || e.Origin != wantOrigin {
+					if e.Attempt != starts || e.Scope == "" || e.ParentScope == "" {
 						t.Fatalf("cursor=%+v", e)
 					}
 				}

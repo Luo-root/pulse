@@ -215,7 +215,7 @@ func (e *Execution) runCheckpointChain(n *Node, rc *RunCtx, chain func(*RunCtx) 
 }
 
 func (e *Execution) finishCheckpointChain(n *Node, rc *RunCtx, ws *writeSet, root CheckpointAttempt, err error, failed *bool, confirmed *NodeFinishReason) error {
-	err = checkpointChainResult(rc, err)
+	_, err = rc.streamResult(err)
 	if failure := e.checkpointErr(); failure != nil {
 		err = failure
 	}
@@ -348,43 +348,30 @@ func retryCheckpoint(rc *RunCtx, next func(*RunCtx) error, attempts int, delay t
 		previous := rc.writes
 		ws := &writeSet{outer: previous}
 		rc.writes, rc.checkpointAttempt = ws, attempt
-		if o.obs != nil {
-			rc.aspectAttempt = attempt.Index
-		}
-		// 新桥以真实分配标记判定；旧桥只有本次调用已经确认失败并推进时可证明是重试。
-		if attempt.Index > 1 && ((attempt.Resumed != nil && !*attempt.Resumed) ||
-			(attempt.Resumed == nil && lastIndex > 0 && attempt.Index > lastIndex)) {
-			o.attempt(AspectRetrying, attempt, parent.Scope, nil, time.Time{})
-		}
-		start := time.Now()
-		o.attempt(AspectAttemptStarted, attempt, parent.Scope, nil, time.Time{})
+		o.startAttempt(rc, attempt, parent.Scope, lastIndex)
 		err = invokeCheckpointChain(next, rc)
 		rc.writes, rc.checkpointAttempt = previous, parent
 		if failure := rc.exec.checkpointErr(); failure != nil {
 			err = failure
 		}
-		if canceled := rc.exec.contextErr(rc.ctx); canceled != nil && (err == nil || isSkipped(err)) {
-			err = &executionCancellation{cause: canceled}
-		}
-		if err == nil || isSkipped(err) {
-			if cerr := ws.commit(rc.exec); cerr != nil {
-				err = cerr
-			}
-			return o.attempt(AspectAttemptFinished, attempt, parent.Scope, err, start)
-		}
-		if isCheckpointFailure(err) || isExecutionCancellation(err) || isErrorInspectionFailure(err) || rc.exec.contextErr(rc.ctx) != nil {
-			return o.attempt(AspectAttemptFinished, attempt, parent.Scope, err, start)
+		result, done := rc.finishRetryAttempt(ws, err)
+		if done || isCheckpointFailure(result.err) || isExecutionCancellation(result.err) ||
+			isErrorInspectionFailure(result.err) || rc.exec.contextErr(rc.ctx) != nil {
+			o.finishAttempt(result)
+			return result.err
 		}
 		// 确认失败先于下一轮；可靠失败本身也作为本次尝试的失败结果报告。
 		if ferr := rc.failCheckpointAttempt(attempt.Scope); ferr != nil {
-			return o.attempt(AspectAttemptFinished, attempt, parent.Scope, ferr, start)
+			result = rc.classifyAspect(ferr)
+			o.finishAttempt(result)
+			return result.err
 		}
-		err = o.attempt(AspectAttemptFinished, attempt, parent.Scope, err, start)
-		if isErrorInspectionFailure(err) || attempt.Index == attempts {
-			return err
+		o.finishAttempt(result)
+		if attempt.Index == attempts {
+			return result.err
 		}
 		lastIndex = attempt.Index
-		if werr := o.backoff(rc, attempt, parent.Scope, delay); werr != nil {
+		if werr := rc.waitRetry(o, attempt, parent.Scope, delay); werr != nil {
 			return werr
 		}
 	}

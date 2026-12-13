@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"context"
 	"fmt"
 	"time"
 )
@@ -359,7 +358,6 @@ const (
 )
 
 type aspectObservation struct {
-	rc      *RunCtx
 	obs     AspectObserver
 	base    AspectEvent
 	start   time.Time
@@ -368,10 +366,11 @@ type aspectObservation struct {
 
 // 只有已报告进入、尚未报告结束的尝试需要异常收尾。每个 Retry 边界独有。
 type aspectPendingAttempt struct {
-	attempt CheckpointAttempt
-	parent  string
-	start   time.Time
-	active  bool
+	index  int
+	scope  string
+	parent string
+	origin AttemptOrigin
+	start  time.Time
 }
 
 func beginAspect(rc *RunCtx, kind AspectKind, name string, limit int) (aspectObservation, *RunCtx) {
@@ -382,7 +381,7 @@ func beginAspect(rc *RunCtx, kind AspectKind, name string, limit int) (aspectObs
 	cp := *rc
 	id := rc.advance.aspectSeq.Add(1)
 	cp.aspectBoundary, cp.aspectAttempt = id, 0
-	o := aspectObservation{rc: &cp, obs: obs, start: time.Now(), base: AspectEvent{
+	o := aspectObservation{obs: obs, start: time.Now(), base: AspectEvent{
 		Site: rc.Site(), NodeID: rc.NodeID(), Kind: kind, Name: name, Limit: limit,
 		Boundary: id, ParentBoundary: rc.aspectBoundary, ParentAttempt: rc.aspectAttempt,
 	}}
@@ -392,113 +391,59 @@ func beginAspect(rc *RunCtx, kind AspectKind, name string, limit int) (aspectObs
 	return o, &cp
 }
 
-// run 先经过节点原有的异常保护，再报告终态。切面自己的错误归类也可能 panic，
-// 不能在尚未赋值的命名返回值上 defer 一条 completed；观察开关不改变业务结果。
-// 内置控制层的 next 已就地隔离业务 panic；剩余异常来自控制层自身，
-// 必须在发生处断开故障 error。NamedAspect 仍用 run 保留业务 panic(error) 的身份。
-func (o aspectObservation) runControl(rc *RunCtx, run func(*RunCtx) error) error {
-	return o.run(rc, func(rc *RunCtx) error {
-		return inspectNodeError(func() error { return run(rc) })
-	})
-}
-
-func (o aspectObservation) run(rc *RunCtx, run func(*RunCtx) error) error {
-	err := invokeNode(rc, run)
-	if p := o.pending; p != nil && p.active {
-		err = o.attempt(AspectAttemptFinished, p.attempt, p.parent, err, p.start)
-	}
-	return o.finish(err)
-}
-
-func (o aspectObservation) emit(event AspectEvent) error {
+func (o aspectObservation) emit(event AspectEvent) {
 	if o.obs == nil {
-		return event.Err
+		return
 	}
 	e := o.base
 	e.Phase, e.Attempt = event.Phase, event.Attempt
 	e.Scope, e.ParentScope, e.Origin = event.Scope, event.ParentScope, event.Origin
 	e.Duration, e.Delay, e.Timeout = event.Duration, event.Delay, event.Timeout
 	e.Time = time.Now()
-	// 错误归因属于引擎控制逻辑；异常必须变成隔离失败，不能和只读回调的 panic 一起丢掉。
-	err := inspectNodeError(func() error {
-		switch e.Phase {
-		case AspectFinished, AspectAttemptFinished, AspectBackoffFinished:
-			e.Reason = finishReason(event.Err)
-			// 本层 Cancel 也可能只是业务返回后的清理，不能据此把独立 RPC 失败降为取消。
-			// 执行域取消、外层控制时限实际到期或已锁存的取消来源才足以保留 canceled；
-			// DeadlineExceeded 不会被后续清理 Cancel 覆盖。
-			if e.Reason == NodeCanceled && o.rc.exec.contextErr(o.rc.exec.ctx) == nil &&
-				o.rc.ctx.Err() != context.DeadlineExceeded && !isExecutionCancellation(event.Err) {
-				e.Reason = NodeFailed
-			}
-		}
-		return event.Err
-	})
-	if failure, ok := err.(*nodePanicError); ok && failure != nil && failure.inspection {
-		e.Reason = NodeFailed
-	}
-	e.Err = err
+	e.Reason, e.Err = event.Reason, event.Err
 	if e.Reason == NodeSkipped {
 		e.Err = nil
 	}
 	callSafely(func() { o.obs.OnAspectEvent(e) })
-	return err
 }
 
-func (o aspectObservation) finish(err error) error {
-	return o.emit(AspectEvent{Phase: AspectFinished, Err: err, Duration: time.Since(o.start), Timeout: o.base.Timeout})
+func (a CheckpointAttempt) origin() AttemptOrigin {
+	if a.Resumed == nil {
+		return AttemptUnknown
+	}
+	if *a.Resumed {
+		return AttemptResumed
+	}
+	return AttemptNew
 }
 
-func (o aspectObservation) attempt(phase AspectPhase, a CheckpointAttempt, parent string, err error, start time.Time) error {
-	if p := o.pending; p != nil {
-		switch phase {
-		case AspectAttemptStarted:
-			*p = aspectPendingAttempt{attempt: a, parent: parent, start: time.Now(), active: true}
-		case AspectAttemptFinished:
-			p.active = false
-		}
+func (o aspectObservation) startAttempt(rc *RunCtx, a CheckpointAttempt, parent string, previous int) {
+	if o.pending == nil {
+		return
 	}
-	origin := AttemptUnknown
-	if a.Resumed != nil {
-		origin = AttemptNew
-		if *a.Resumed {
-			origin = AttemptResumed
-		}
+	rc.aspectAttempt = a.Index
+	e := AspectEvent{Attempt: a.Index, Scope: a.Scope, ParentScope: parent, Origin: a.origin()}
+	// 旧桥只有本次调用已经确认失败并推进时，才能证明是重试。
+	if a.Index > 1 && (e.Origin == AttemptNew || (e.Origin == AttemptUnknown && previous > 0 && a.Index > previous)) {
+		e.Phase = AspectRetrying
+		o.emit(e)
 	}
-	e := AspectEvent{Phase: phase, Attempt: a.Index, Scope: a.Scope, ParentScope: parent, Origin: origin, Err: err}
-	if !start.IsZero() {
-		e.Duration = time.Since(start)
-	}
-	return o.emit(e)
-}
-
-func (o aspectObservation) backoff(rc *RunCtx, a CheckpointAttempt, parent string, delay time.Duration) error {
-	if delay <= 0 {
-		return nil
-	}
-	start := time.Now()
-	// 延迟与尝试身份同源，但等待结束不是下一次分配成功的承诺。
-	origin := AttemptUnknown
-	if a.Resumed != nil {
-		origin = AttemptNew
-		if *a.Resumed {
-			origin = AttemptResumed
-		}
-	}
-	e := AspectEvent{Phase: AspectBackoffStarted, Attempt: a.Index, Scope: a.Scope, ParentScope: parent, Origin: origin, Delay: delay}
+	*o.pending = aspectPendingAttempt{index: a.Index, scope: a.Scope, parent: parent, origin: e.Origin, start: time.Now()}
+	e.Phase = AspectAttemptStarted
 	o.emit(e)
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	end := rc.beginWait(WaitRetry, "node")
-	var err error
-	select {
-	case <-timer.C:
-	case <-rc.ctx.Done():
-		err = rc.ctx.Err()
+}
+
+func (o aspectObservation) finishAttempt(result aspectResult) {
+	p := o.pending
+	if p == nil || p.start.IsZero() {
+		return
 	}
-	end()
-	e.Phase, e.Err, e.Duration = AspectBackoffFinished, err, time.Since(start)
-	return o.emit(e)
+	duration := time.Since(p.start)
+	p.start = time.Time{}
+	o.emit(AspectEvent{
+		Phase: AspectAttemptFinished, Attempt: p.index, Scope: p.scope, ParentScope: p.parent, Origin: p.origin,
+		Reason: result.reason, Err: result.err, Duration: duration,
+	})
 }
 
 // NamedAspect 显式登记自定义切面的名字并记录进出。它不猜函数名，也不声称知道
@@ -511,6 +456,6 @@ func NamedAspect(name string, aspect Aspect) Aspect {
 	return func(rc *RunCtx, next func(*RunCtx) error) error {
 		o, inner := beginAspect(rc, AspectCustom, name, 0)
 		o.emit(AspectEvent{Phase: AspectStarted})
-		return o.run(inner, func(rc *RunCtx) error { return aspect(rc, next) })
+		return inner.runAspect(o, func(rc *RunCtx) error { return aspect(rc, next) })
 	}
 }

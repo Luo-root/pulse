@@ -13,13 +13,14 @@ import "fmt"
 // `Set` 出 channel 就 `return`，把真正的发送留给无人观测的后台 goroutine——
 // 节点已经 completed，错误回不到图上、取消也叫不醒它，`defer close` 还经常漏。
 
-// StreamOption 配置流式辅助件（`Produce` / `Consume` / `Tee`）。
+// StreamOption 配置原生流和受管流。来源与缓冲属于写端，消息处理策略属于受管流读取端。
 type StreamOption func(*streamConfig)
 
 type streamConfig struct {
 	buf              int
 	aspects          []Aspect
 	checkpointSource CheckpointStreamSource
+	sourceSet        bool // 即使显式传入零值，消费端和原生流也应指出选项用错位置。
 	messageOptions   []MessageOption
 }
 
@@ -52,10 +53,17 @@ func WithBuffer(n int) StreamOption {
 }
 
 func checkNativeStreamOptions(id string, cfg streamConfig) error {
-	if cfg.checkpointSource != (CheckpointStreamSource{}) || len(cfg.messageOptions) != 0 {
-		return fmt.Errorf("pulse: stream node %q: WithStreamSource and WithMessageHandling require a managed Stream endpoint; use ProduceStream, ConsumeStream or TeeStream", id)
+	if cfg.sourceSet {
+		return streamSourceOptionError(id)
+	}
+	if len(cfg.messageOptions) != 0 {
+		return fmt.Errorf("pulse: stream node %q: WithMessageHandling requires a managed Stream input; use ConsumeStream or TeeStream", id)
 	}
 	return nil
+}
+
+func streamSourceOptionError(id string) error {
+	return fmt.Errorf("pulse: stream node %q: WithStreamSource requires a managed Stream writer; use OpenStream, ProduceStream or TeeStream", id)
 }
 
 func newStreamConfig(opts []StreamOption) streamConfig {
@@ -144,12 +152,15 @@ func Produce[T any](g *Graph, id, description string, out Key[<-chan T],
 			return err
 		}
 		return fn(rc, func(v T) error {
+			if err := rc.exec.contextErr(rc.ctx); err != nil {
+				return err
+			}
 			select {
 			case ch <- v:
 				// 发成功了也要复查 ctx：「发得出去」与「已取消」同时就绪时 select
 				// 随机挑（与 acquire 的复查同一条纪律）。少了这一眼，取消之后还会
 				// 继续发，这一轮也可能把取消报成成功。
-				return rc.Context().Err()
+				return rc.exec.contextErr(rc.ctx)
 			case <-rc.Context().Done():
 				return rc.Context().Err()
 			}
@@ -239,7 +250,7 @@ func Consume[T any](g *Graph, id, description string, in Key[<-chan T],
 				// （与 acquire 的复查同一条纪律）。少了这一眼，「channel 已关闭 +
 				// 同刻被取消」会走成 `return nil`——把取消报成成功；有缓冲时还会
 				// 在取消之后继续调 fn。
-				if err := rc.Context().Err(); err != nil {
+				if err := rc.exec.contextErr(rc.ctx); err != nil {
 					return err
 				}
 				if !ok {
@@ -346,7 +357,7 @@ func Tee[T any](g *Graph, id, description string, in Key[<-chan T], outs []Key[<
 			case <-rc.Context().Done():
 				return rc.Context().Err()
 			case v, ok := <-src:
-				if err := rc.Context().Err(); err != nil { // 同 Consume：进了分支先复查
+				if err := rc.exec.contextErr(rc.ctx); err != nil { // 同 Consume：进了分支先复查
 					return err
 				}
 				if !ok {
@@ -355,7 +366,7 @@ func Tee[T any](g *Graph, id, description string, in Key[<-chan T], outs []Key[<
 				for _, ch := range chans {
 					select {
 					case ch <- v:
-						if err := rc.Context().Err(); err != nil {
+						if err := rc.exec.contextErr(rc.ctx); err != nil {
 							return err
 						}
 					case <-rc.Context().Done():

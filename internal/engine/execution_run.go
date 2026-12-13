@@ -181,8 +181,8 @@ func (e *Execution) runNode(n *Node) {
 				return fault.NoValue(skipped...)
 			}
 		}
-		if rc.ctx.Err() != nil {
-			return rc.ctx.Err()
+		if err := e.contextErr(rc.ctx); err != nil {
+			return err
 		}
 		// 挂子图那一步**不吃名额**：它整段（取值 + 子图 + 桥回）都在等子图跑完，
 		// 占着名额就等于把父侧额度锁在「等」上——名额共享之后那就是死锁
@@ -195,6 +195,10 @@ func (e *Execution) runNode(n *Node) {
 		}
 		emitRunning()
 		if n.run != nil {
+			// 等待名额或执行观察回调期间宿主也可能取消。进入业务前再采样一次。
+			if err := e.contextErr(rc.ctx); err != nil {
+				return err
+			}
 			return invokeNode(rc, n.run)
 		}
 		return nil

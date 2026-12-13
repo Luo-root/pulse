@@ -155,7 +155,7 @@ func (a *managedAck[T]) messageLock() streamLock { return a.stream.streamLock() 
 
 func (a *managedAck[T]) beginMessageCallback(rc *RunCtx) error {
 	s := a.stream
-	if err := rc.Context().Err(); err != nil {
+	if err := rc.exec.contextErr(rc.ctx); err != nil {
 		return err
 	}
 	// 只协调同一交付。此流的其他发送和确认可以与回调并行。

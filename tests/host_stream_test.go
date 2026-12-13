@@ -170,20 +170,20 @@ func TestHostStreamRegistrationAndSkip(t *testing.T) {
 	}
 	for _, invalid := range []flow.Key[flow.Stream[int]]{pulse.NewKey[flow.Stream[int]]("internal"), {}} {
 		if _, err := flow.SubscribeStream(e, invalid); err == nil ||
-			!strings.Contains(err.Error(), "not a declared stream output") || errors.Is(err, fault.ErrUndeclared) {
+			!strings.Contains(err.Error(), "not a declared stream output") || !errors.Is(err, fault.ErrUndeclared) {
 			t.Fatalf("SubscribeStream with key %q = %v, want the declaration error", invalid.Name(), err)
 		}
 	}
 	wrongType := pulse.NewKey[flow.Stream[string]](key.Name())
-	if _, err := flow.SubscribeStream(e, wrongType); err == nil || !strings.Contains(err.Error(), "not a declared stream output") {
+	if _, err := flow.SubscribeStream(e, wrongType); !errors.Is(err, fault.ErrUndeclared) || !strings.Contains(err.Error(), "not a declared stream output") {
 		t.Fatalf("SubscribeStream with mismatched type = %v, want the declaration error", err)
 	}
 	sub, err := flow.SubscribeStream(e, pulse.NewKey[flow.Stream[int]](key.Name()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := flow.SubscribeStream(e, key); err == nil {
-		t.Fatal("duplicate subscription accepted")
+	if _, err := flow.SubscribeStream(e, key); err == nil || errors.Is(err, fault.ErrUndeclared) {
+		t.Fatalf("duplicate subscription = %v", err)
 	}
 	if err := e.Start(); err != nil {
 		t.Fatal(err)

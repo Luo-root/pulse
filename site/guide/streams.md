@@ -112,7 +112,7 @@ left=6 right=6
 
 装配完成后可通过 `g.Validate().Warnings` 检查受管流的条件性等待环。例如，`TeeStream` 的一路在子图中由 `ConsumeStream` 读到 EOF，另一路的读者要等子图完成后才会发布的普通 `Out`。后一支的缓冲填满时，Tee 停在发送处，子图和读者可能一直互等。告警列出涉及的挂载路径和键。发送量能装进缓冲，或消费端及时停止时，同样的接线可以完成，所以 `Validate` 和 `Start` 允许这种拓扑。
 
-`flow.WithMessageHandling(flow.WithMessageRetry(3, 0), flow.WithMessageLimit(8))` 配置 ConsumeStream/TeeStream 的当前消息尝试；ProduceStream 没有输入消息，会拒绝非空消息配置。`flow.WithStreamSource(id, resumable)` 声明来源续读能力，后文说明其责任。
+`flow.WithMessageHandling(flow.WithMessageRetry(3, 0), flow.WithMessageLimit(8))` 配置 ConsumeStream 和 TeeStream 的当前消息尝试。ProduceStream 没有输入消息，会拒绝非空消息配置。`flow.WithStreamSource(id, resumable)` 声明写端的来源续读能力，传给 OpenStream、ProduceStream 或 TeeStream。传给 ConsumeStream 会在装配时报错。
 
 ## 手写 NewNode、Receive 和 Ack
 

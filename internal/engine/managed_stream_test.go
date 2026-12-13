@@ -662,6 +662,79 @@ func TestManagedHostReceiveAfterExecutionCancellation(t *testing.T) {
 	}
 }
 
+func TestManagedHostCancellationBeforeCapacityReturns(t *testing.T) {
+	writer, stream, writerRC, readerRC := managedTestEndpoint[int](t, 1)
+	// 只取消原始宿主域，固定派生域尚未收到通知的窗口。
+	host, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	writerRC.exec.hostCtx = host
+	managedTestOK(t, writer.Send(1))
+	delivery, err := stream.Receive(readerRC)
+	managedTestOK(t, err)
+	result := managedTestBlockedSend(t, writerRC, func() error { return writer.Send(2) })
+	cancel()
+	managedTestOK(t, delivery.Ack())
+	if err := managedTestResult(t, writerRC.ctx, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Send=%v", err)
+	}
+	if got := stream.Snapshot(); got.LastSequence != 1 || got.AckedThrough != 1 || got.InFlight != 0 {
+		t.Fatalf("stream=%+v", got)
+	}
+	if _, err := stream.Receive(readerRC); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Receive=%v", err)
+	}
+}
+
+func TestManagedHostReadDuringDelayedCancellation(t *testing.T) {
+	for _, completed := range []bool{false, true} {
+		t.Run(fmt.Sprint(completed), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			host := delayedHostContext{Context: ctx, done: make(chan struct{}), release: make(chan struct{})}
+			defer close(host.release)
+			key := NewKey[Stream[int]]("output")
+			g := mustNew(t, host, "subscription")
+			managedTestOK(t, g.DeclareOutput(NewPort(key)))
+			managedTestOK(t, ProduceStream(g, "src", "", key, func(_ *RunCtx, w *StreamWriter[int]) error {
+				return w.Send(7)
+			}))
+			e, err := g.NewExecution(host, Inputs{})
+			managedTestOK(t, err)
+			defer e.Cancel()
+			defer time.AfterFunc(5*time.Second, e.Cancel).Stop()
+			sub, err := SubscribeStream(e, key)
+			managedTestOK(t, err)
+			managedTestOK(t, e.Start())
+			v, err := e.slotOf(key.asRef()).wait(e.ctx)
+			managedTestOK(t, err)
+			stream := v.(Stream[int])
+			waitCheckpointSignal(t, e.ctx, stream.Done())
+			if completed {
+				d, err := sub.Receive(t.Context())
+				managedTestOK(t, err)
+				managedTestOK(t, d.Ack())
+				managedTestOK(t, e.Wait())
+			}
+			cancel()
+			close(host.done)
+			_, err = sub.Receive(t.Context())
+			if completed {
+				if err != io.EOF {
+					t.Fatalf("after success: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, context.Canceled) || !errors.Is(sub.Stop(t.Context()), context.Canceled) || len(stream.state.queue) != 1 {
+				t.Fatalf("Receive=%v, stream=%+v", err, stream.Snapshot())
+			}
+			e.Cancel()
+			if err := e.Wait(); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Wait=%v", err)
+			}
+		})
+	}
+}
+
 func TestManagedHostPreCanceledCallKeepsHealthyTail(t *testing.T) {
 	sent := make(chan struct{})
 	ctx, e, sub := managedTestHostSubscription(t, func(_ *RunCtx, writer *StreamWriter[int]) error {
