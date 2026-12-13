@@ -1115,6 +1115,35 @@ type AttemptOrigin = engine.AttemptOrigin
 //	}
 type AspectEvent = engine.AspectEvent
 
+// RetryPolicy 为节点与消息提供相同的重试决策。零值只尝试一次。
+// Aspect 和 MessageOption 按值保存配置。并发复用时，RetryIf 也须支持并发调用。
+//
+// 只有当前尝试失败、仍有次数且运行时允许重试时，才同步调用 RetryIf。
+// 返回 false 会保留本次错误。回调应快速返回，panic 按错误检查失败处理。
+// 首次重试等待 Delay，指数模式每次翻倍。先限制上限，再在 (0, 间隔] 内均匀抽取抖动值。
+// 启用检查点时只支持固定间隔和 MaxDelay，设置 RetryIf、Exponential 或 Jitter
+// 会在进入该重试边界时以 CheckpointError 终止执行。
+//
+//	struct {
+//		Attempts    int              // 包括首次调用，非正数按一次处理。
+//		Delay       time.Duration    // 初始间隔，非正数立即重试。
+//		MaxDelay    time.Duration    // 间隔上限，非正数采用 time.Duration 的最大值。
+//		Exponential bool             // 失败后逐次翻倍。
+//		Jitter      bool             // 对每次正间隔独立采样。
+//		RetryIf     func(error) bool // nil 表示允许重试所有可重试错误。
+//	}
+//
+//
+//	func (p RetryPolicy) Aspect() Aspect
+//
+// Aspect 将策略应用于整个节点，沿用 Retry 的写暂存、推进闸与观察事件。
+//
+//	func (p RetryPolicy) MessageOption() MessageOption
+//
+// MessageOption 将策略应用于 HandleMessage 的单条交付。多次设置策略时以最后一次为准。
+// 每次等待会临时让出业务额度，写入和确认边界沿用 HandleMessage 的规则。
+type RetryPolicy = engine.RetryPolicy
+
 // GraphStatus 是一次执行的生命周期状态。图级没有 skipped：跳过是正常的节点结果。
 type GraphStatus = engine.GraphStatus
 

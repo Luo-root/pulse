@@ -65,6 +65,8 @@ If parent Retry confirms failure and starts another attempt, it cannot borrow ol
 
 Persistent Retry boundaries are distinguished by effective aspect-chain position and parent Scope, not function pointers or this invocation's call count. The complete root chain has Limit 1. Once final failure is confirmed, Resume must not allocate a fresh root scope or replenish retry budgets. A new complete business run needs a new RunID.
 
+The checkpoint cursor tracks attempts. Early-stop decisions and the next eligible execution time have no persistent record. `RetryPolicy` supports fixed intervals and `MaxDelay` for both nodes and messages. Setting `RetryIf`, `Exponential` or `Jitter` latches a `CheckpointError` with operation `retry policy` before opening the nested or message attempt. The complete node's root attempt may already be open. This configuration error consumes no business failure budget.
+
 ## Validate recovery as a whole
 
 NodeCheckpoint Reason accepts completed or skipped only. Outputs must exactly cover all of that node's Provides, including implicit skipped outputs. States are ready/skipped only, with matching names, real types, and assignable values. Pending is not a confirmed result. Valid nil interfaces and typed nil values remain ready.

@@ -426,6 +426,15 @@ type Registry = engine.Registry struct (comparable=false)
     func (*Registry) TypeTagOf(name string) (string, bool)
 func Requires[T any](keys ...Key[T]) []KeyRef
 func Retry(attempts int, delay time.Duration) Aspect
+type RetryPolicy = engine.RetryPolicy struct (comparable=false)
+    field Attempts int
+    field Delay time.Duration
+    field MaxDelay time.Duration
+    field Exponential bool
+    field Jitter bool
+    field RetryIf func(error) bool
+    func (RetryPolicy) Aspect() Aspect
+    func (RetryPolicy) MessageOption() MessageOption
 type RunCtx = engine.RunCtx struct (comparable=false)
     func (*RunCtx) Cancel()
     func (*RunCtx) Context() context.Context

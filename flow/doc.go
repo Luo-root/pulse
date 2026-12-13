@@ -11,6 +11,7 @@
 // 需要读取结果时，用 Graph.NewExecution 创建 [Execution]，成功 Start 后调用 Wait。
 // Wait 成功后，用 [ReadOutput] 读取已声明的出口。Graph.Topology 展示静态接线，
 // Execution.Snapshot 展示当前进度，[Observer] 接收生命周期事件。
+// [RetryPolicy] 用同一套错误判定和退避参数配置节点切面与单条消息处理。
 //
 // # 流与检查点
 //

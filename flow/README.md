@@ -80,6 +80,10 @@ func run(ctx context.Context) error {
 
 布局和端口属于 `Graph`，输入、槽位、取消与终态属于每次新建的 `Execution`。装配完后可调用 `Graph.Validate`，从报告读取 `Errors`、`Warnings`，或用 `Err()` 取得首个阻断错误。校验通过时封口定义树，`Execution.Start` 还会检查本轮的输入和执行条件。 [生命周期参考](../site/reference/lifecycle.md)
 
+## 按错误选择重试
+
+固定次数与间隔可直接用 `Retry` 或 `WithMessageRetry`。需要按错误停止、指数退避、间隔上限或随机抖动时，使用 `RetryPolicy`。`policy.Aspect()` 包住节点，`policy.MessageOption()` 传给 `HandleMessage` 或 `WithMessageHandling`。两个入口各自计算尝试次数，分别维护节点写集和消息确认。检查点执行支持固定间隔和 `MaxDelay`。 [重试示例与限制](../site/guide/retry-cancellation.md)
+
 ## 实现归属
 
 | 能力 | 入口与实现 |

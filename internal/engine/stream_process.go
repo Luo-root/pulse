@@ -14,19 +14,37 @@ import (
 type MessageOption func(*messageConfig)
 
 type messageConfig struct {
-	attempts int
-	delay    time.Duration
-	limit    int
+	retry RetryPolicy
+	limit int
+}
+
+func newMessageConfig(opts []MessageOption) messageConfig {
+	defaults := messageConfig{retry: RetryPolicy{Attempts: 1}, limit: 64}
+	if len(opts) == 0 {
+		return defaults
+	}
+	// 只有需要传给选项的副本会逃逸，默认处理每条消息时免去一次分配。
+	cfg := defaults
+	for _, option := range opts {
+		if option != nil {
+			option(&cfg)
+		}
+	}
+	return cfg
 }
 
 // WithMessageRetry 最多处理同一交付 attempts 次；非正次数按一次处理。
 // delay 只在失败后的两次尝试之间等待，等待期间临时让出节点业务额度。
 func WithMessageRetry(attempts int, delay time.Duration) MessageOption {
-	if attempts <= 0 {
-		attempts = 1
-	}
+	return RetryPolicy{Attempts: attempts, Delay: delay}.MessageOption()
+}
+
+// MessageOption 将策略应用于 HandleMessage 的单条交付。多次设置策略时以最后一次为准。
+// 每次等待会临时让出业务额度，写入和确认边界沿用 HandleMessage 的规则。
+func (p RetryPolicy) MessageOption() MessageOption {
+	p = p.normalized()
 	return func(c *messageConfig) {
-		c.attempts, c.delay = attempts, delay
+		c.retry = p
 	}
 }
 
@@ -89,34 +107,32 @@ func HandleMessage[T any](rc *RunCtx, delivery Delivery[T], fn func(*RunCtx, T) 
 	if _, err = input.admitReader(rc.managedReaderID(), rc.node.compete, false); err != nil {
 		return err
 	}
-	cfg := messageConfig{attempts: 1, limit: 64}
-	for _, option := range opts {
-		if option != nil {
-			option(&cfg)
-		}
-	}
+	cfg := newMessageConfig(opts)
 	var inputID CheckpointStreamAcknowledgement
 	if rc.exec.checkpoint != nil {
+		if err := cfg.retry.checkCheckpoint(rc.exec); err != nil {
+			return err
+		}
 		if input.checkpoint == nil {
 			return rc.exec.stopCheckpoint("open message attempt", fmt.Errorf("message input has no checkpoint stream identity"))
 		}
 		inputID = delivery.ack.checkpointAcknowledgement()
 	}
-	for attempt := 0; attempt < cfg.attempts; attempt++ {
+	for attempt := 0; attempt < cfg.retry.Attempts; attempt++ {
 		if err = rc.Context().Err(); err != nil {
 			return err
 		}
 		if !delivery.active() {
 			return fault.ErrDeliveryExpired
 		}
-		checkpoint, openErr := rc.openCheckpointMessage(inputID, cfg.attempts)
+		checkpoint, openErr := rc.openCheckpointMessage(inputID, cfg.retry.Attempts)
 		if openErr != nil {
 			return openErr
 		}
 		index := attempt + 1
 		if checkpoint != nil {
 			if checkpoint.attempt.Exhausted {
-				return fmt.Errorf("pulse: HandleMessage on node %q exhausted after %d confirmed attempts", rc.NodeID(), cfg.attempts)
+				return fmt.Errorf("pulse: HandleMessage on node %q exhausted after %d confirmed attempts", rc.NodeID(), cfg.retry.Attempts)
 			}
 			index = checkpoint.attempt.Index
 		}
@@ -157,18 +173,19 @@ func HandleMessage[T any](rc *RunCtx, delivery Delivery[T], fn func(*RunCtx, T) 
 		if canceled := rc.exec.Context().Err(); canceled != nil {
 			return canceled
 		}
-		if index == cfg.attempts {
-			return err
-		}
 		if rc.Context().Err() != nil {
 			// 本次失败已确认；本层清理阻止下一次尝试，不能替换
 			// 回调或帧已确定的失败。宿主中断在上面单独处理。
 			return err
 		}
-		if cfg.delay > 0 {
+		delay, stop := cfg.retry.next(index, err)
+		if stop != nil {
+			return stop
+		}
+		if delay > 0 {
 			if waitErr := rc.waitStream(func(ctx context.Context) error {
 				defer rc.beginWait(WaitRetry, "message")()
-				timer := time.NewTimer(cfg.delay)
+				timer := time.NewTimer(delay)
 				defer timer.Stop()
 				select {
 				case <-timer.C:

@@ -37,6 +37,29 @@ func addFetch(g *flow.Graph, input, result flow.Key[string],
 
 错误链包含 `CheckpointError` 时立即停止，即使本图没有启用检查点。例如业务体返回外部工具的可靠提交失败，`Retry(3, 0)` 也只执行一次。可靠操作可能已经写成、但没有拿到确认；继续重试会重复不确定的操作，应由宿主读取权威记录后决定如何恢复。
 
+## 按错误停止与退避
+
+假设宿主用 `errBusy` 表示限流。再导入 `errors`，把上例的 `flow.Retry(3, 100*time.Millisecond)` 替换为 `policy.Aspect()`，让其他错误立即返回。
+
+```go
+policy := flow.RetryPolicy{
+	Attempts:    5,
+	Delay:       100 * time.Millisecond,
+	MaxDelay:    500 * time.Millisecond,
+	Exponential: true,
+	Jitter:      true,
+	RetryIf:     func(err error) bool { return errors.Is(err, errBusy) },
+}
+```
+
+五次尝试最多等待四次。每次重试先计算间隔上限，依次为 100、200、400、500 ms，再从 1 ns 到当次上限均匀抽样。关闭 `Jitter` 就使用当次上限。节点的 `AspectBackoffStarted` 和 `AspectBackoffFinished` 通过 `Delay` 报告本次选定的间隔。非正 `Delay` 立即重试，非正 `MaxDelay` 使用 `time.Duration` 最大值。策略零值只执行一次。
+
+在仍有次数且运行时允许重试时，才同步调用 `RetryIf`。`nil` 允许继续，返回 false 时保留本次错误链，panic 会导致错误检查失败。并发复用策略时回调也需要支持并发，回调中应快速返回。每层重试独立计数，内层提前停止后，外层仍可根据收到的错误决定是否重试。
+
+单条消息可用 `flow.HandleMessage(rc, delivery, fn, policy.MessageOption())`，或给 `ConsumeStream`、`TeeStream` 传 `flow.WithMessageHandling(policy.MessageOption())`。多次设置消息重试策略时以最后一份为准。每次等待会临时让出业务额度，成功后只确认当前交付一次。
+
+启用 `WithExecCheckpoint` 时只支持固定间隔和 `MaxDelay`。配置 `RetryIf`、`Exponential` 或 `Jitter` 会在进入对应重试边界时触发 `CheckpointError`。 [检查点重试预算](../reference/checkpoint.md)
+
 ## 失败尝试的输出不会发布
 
 每次 Retry 尝试都有独立的输出写集，即暂存本次 `Set` 与 `Skip` 的集合。假设一次业务体先写结果，然后发现后续检查失败：
