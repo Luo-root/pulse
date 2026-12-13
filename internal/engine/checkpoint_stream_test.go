@@ -1049,10 +1049,20 @@ func TestCheckpointSubCompletedSourceKeepsActiveConfirmationContext(t *testing.T
 					return CheckpointStreamRecord{Stream: *request.Restore, Resumed: true, LastSequence: 1, Pending: []CheckpointStreamMessage{{Sequence: 1, Value: 8}}}, nil
 				}
 			}
+			var e *Execution
 			var confirmed atomic.Int32
 			hooks.StreamHooks.Commit = func(ctx context.Context, commit CheckpointMessageCommit) error {
 				if err := ctx.Err(); err != nil {
 					return fmt.Errorf("confirmation used source/temporary host context: %w", err)
+				}
+				found := false
+				for _, w := range e.Snapshot().Waits {
+					if w.Reason == WaitCheckpoint && w.Target == "commit message" && w.NodeID == "" {
+						found = true
+					}
+				}
+				if !found {
+					t.Error("子图完成后根快照缺少尾部确认等待")
 				}
 				if commit.Scope == "root" || len(commit.Inputs)+len(commit.Stops) != 1 {
 					return fmt.Errorf("source identity changed with actor context: %+v", commit)
@@ -1060,7 +1070,8 @@ func TestCheckpointSubCompletedSourceKeepsActiveConfirmationContext(t *testing.T
 				confirmed.Add(1)
 				return nil
 			}
-			e, err := parent.NewExecution(ctx, Inputs{}, WithExecCheckpoint("root", hooks))
+			var err error
+			e, err = parent.NewExecution(ctx, Inputs{}, WithExecCheckpoint("root", hooks), WithExecWaitTracking())
 			if err != nil {
 				t.Fatal(err)
 			}

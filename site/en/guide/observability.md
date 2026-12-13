@@ -172,9 +172,11 @@ return exec.Wait()
 | `stream_capacity` | Source key of a stream waiting for send capacity |
 | `stream_message` | Source key awaiting a delivery or stream termination |
 | `retry` | `node` or `message` backoff |
-| `checkpoint` | Operation name for the duration of a synchronous checkpoint call. Execution-level operations have an empty `NodeID` |
+| `checkpoint` | Operation name for the duration of a synchronous checkpoint call. Shared `open stream` and `commit message` calls appear in the root snapshot with an empty `NodeID` |
 
 Entries follow start time. Children inherit the option. Inspect `Child.Snapshot()` for each mount's path and waits. Instrument application I/O, custom `select` blocks and custom aspect code in the application. A sample can miss short waits and a disabled tracker also yields an empty list.
+
+Stream wait entries cover managed sends and receives by nodes. When investigating `Wait`, also check host subscription receives, outstanding host acknowledgements and unresolved sources during checkpointed child pass-through. These can be outstanding even with an empty `Waits` list.
 
 A snapshot is not an atomic sample of every layer and slot, and it contains no business values. A running node may have ready outputs while others remain pending. Unpublished Retry staging does not appear in snapshots.
 

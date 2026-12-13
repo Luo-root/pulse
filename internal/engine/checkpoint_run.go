@@ -68,9 +68,14 @@ func (e *Execution) callCheckpoint(ctx, control context.Context, node, op string
 			err = e.stopCheckpoint(op, fmt.Errorf("hook panicked (%T)", rec))
 		}
 	}()
-	// 覆盖整个同步调用，包括 panic 和 Goexit 的展开。共享操作归执行所有。
+	// 共享 Open 与尾部消息确认可能晚于来源子图的 Wait。它们由根执行会合，
+	// 只调整观测归属，Hook 仍使用原 Site、作用域与控制上下文。
+	owner := e
+	if node == "" && e.waits != nil {
+		owner = e.checkpoint.failure.root
+	}
 	func() {
-		defer e.beginWait(node, WaitCheckpoint, op)()
+		defer owner.beginWait(node, WaitCheckpoint, op)()
 		err = fn(control)
 	}()
 	returned = true
