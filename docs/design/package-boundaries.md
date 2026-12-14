@@ -12,6 +12,7 @@
 | 声明输入和依赖 | `flow.Requires`、`Provides`、`Deps`、`Seed`、`Registry` | [键与端口](../../internal/engine/key.go)、[本次输入](../../internal/engine/inputs.go) |
 | 装配、校验和复用子图 | `Graph.Add`、`DeclareInput`、`DeclareOutput`、`Validate`、`flow.Sub` | [图](../../internal/engine/graph.go)、[校验计划](../../internal/engine/validation_plan.go)、[挂载](../../internal/engine/sub.go) |
 | 创建执行、启动、取消和收尾 | `Graph.NewExecution`、`Execution.Start`、`Cancel`、`Wait` | [执行](../../internal/engine/execution.go)、[节点调度](../../internal/engine/execution_run.go) |
+| 按输入派发并复用工作协程 | `flow.WithExecWorkerReuse` | [读者索引](../../internal/engine/dispatch_plan.go)、[派发与收尾](../../internal/engine/dispatch.go)、[就绪队列](../../internal/engine/scheduler/README.md) |
 | 节点读写和失败重试 | `flow.Get`、`Set`、`Skip`、`Retry`、`Timeout` | [节点](../../internal/engine/node.go)、[槽与尝试写集](../../internal/engine/slot.go)、[切面](../../internal/engine/aspect.go) |
 | 消费消息或观察终态 | `Stream.Receive`、`Delivery.Ack`、`flow.HandleMessage` | [受管流](../../internal/engine/managed_stream.go)、[交付](../../internal/engine/managed_delivery.go)、[消息处理](../../internal/engine/stream_process.go) |
 | 观察结构、状态和结果 | `Graph.Topology`、`Execution.Snapshot`、`flow.ReadOutput` | [静态拓扑](../../internal/engine/topology.go)、[运行视图](../../internal/engine/snapshot.go) |
@@ -31,9 +32,12 @@ flowchart LR
     pulse --> engine[internal/engine]
     flow --> engine
     engine --> fault
+    engine --> scheduler[internal/engine/scheduler]
 ```
 
 `Graph.NewExecution` 返回 `*Execution`，`Execution.Graph` 又返回 `*Graph`。节点读写、挂载、流和检查点还共享槽位与写集。把这组实现放在同一 Go 包，可以在类型所在处维护私有约束，也能避免相互导入。包内按状态归属拆文件，应用经公开包访问。
+
+`scheduler` 只处理下标、输入计数和派发位置。`engine` 掌握槽位首次发布、节点调用与取消边界，负责把就绪下标交给现有节点入口。每个 `Execution` 持有自己的队列，只有封口图上的静态读者索引可以共享。
 
 根包只提供五个正式构造器。调用方用 `pulse.NewKey[int]` 创建键，类型写成 `flow.Key[int]`。同一个键直接传给 `flow.Requires` 和 `flow.Get`。别名具有相同的类型身份和方法集，接收者调用直接使用引擎实现。`Graph.NewExecution` 依赖已装配的图，属于图的方法。`observe.NewLineSink` 负责记录输出，归观测包。
 

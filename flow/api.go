@@ -1689,6 +1689,19 @@ func WithStreamSource(id string, resumable bool) StreamOption {
 	return engine.WithStreamSource(id, resumable)
 }
 
+// WithExecWorkerReuse 允许本次执行及子执行在节点收尾后复用工作协程。
+// 配合正数 WithMaxRunning 或 WithExecMaxRunning 使用。普通节点在全部输入到达后
+// 才参与派发，业务额度仍由原名额表控制。每个节点有独立的 RunCtx、写入与终态。
+//
+// 观察者、图级切面和检查点需要从输入等待之前进入节点栈，所在执行逐节点启动。
+// 子图挂载步骤、带切面的节点和流参与者也各自启动，同层的普通节点仍可复用。
+//
+// 复用的协程在进入每个节点时采用执行 context 的 pprof 标签。请把标签随
+// NewExecution 或 Run 的 ctx 传入。依赖协程身份或线程绑定的业务应使用默认模式。
+func WithExecWorkerReuse() ExecOption {
+	return engine.WithExecWorkerReuse()
+}
+
 // WithExecWaitTracking 为本次执行及其子执行记录引擎可见的等待，供 Snapshot.Waits 查询。
 // 默认关闭。启用后每次实际等待记录开始时间及目标，解除时移除。
 func WithExecWaitTracking() ExecOption {
@@ -2361,7 +2374,8 @@ func Join[T, O any](g *Graph, id, description string, ins []Key[T], out Key[O],
 //
 // 语义与手写 N 个 NewNode **完全一致**：
 //
-//   - 实例各自一个节点、各自 goroutine（并发上限仍由 WithMaxRunning 管）；
+//   - 各分片有独立的节点、运行上下文和输出，并发上限由 WithMaxRunning 管。
+//     默认各自启动 goroutine。WithExecWorkerReuse 允许普通分片在前一节点结束后复用协程；
 //   - 某个实例返回 NoValue() → **它整个节点以跳过收尾**，不是失败；下游 Join
 //     会在 `Batch.Missing()` 里看见它（这正是「部分产出」的正常表达）；
 //   - 任一实例返回 error → 首错取消整图（失败显式，糖不吞错）；

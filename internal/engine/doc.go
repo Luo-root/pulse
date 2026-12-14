@@ -13,5 +13,6 @@
 //
 // [Graph.Topology] 提供静态拓扑，[Execution.Snapshot] 提供本轮状态，
 // [Observer] 接收执行事件。可靠集成用 [CheckpointHooks] 接入检查点桥。
-// 本包仅依赖 Go 标准库和 fault。
+// [WithExecWorkerReuse] 启用按键派发，scheduler 子包管理输入计数与就绪队列。
+// 引擎依赖标准库、内部调度队列和 fault。
 package engine

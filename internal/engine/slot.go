@@ -137,16 +137,23 @@ func (s *slot) resolveValue(v any) error { return s.resolve(slotReady, v) }
 func (s *slot) resolveSkip() error { return s.resolve(slotSkipped, nil) }
 
 func (s *slot) resolve(state slotState, value any) error {
+	return s.publish(nil, keyRef{}, state, value)
+}
+
+// 只有执行槽的首次到达才推进读者。通知在释放槽锁后发出，暂存和重复写都不发。
+func (s *slot) publish(e *Execution, ref keyRef, state slotState, value any) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.checkResolveLocked(state); err != nil {
-		return err
-	}
-	if s.target == nil && s.state == slotPending {
+	err := s.checkResolveLocked(state)
+	first := err == nil && s.target == nil && s.state == slotPending
+	if first {
 		s.state, s.value = state, value
 		s.signalLocked()
 	}
-	return nil
+	s.mu.Unlock()
+	if first && e != nil && e.dispatch != nil {
+		e.dispatch.arrive(ref.name, state)
+	}
+	return err
 }
 
 // checkResolveLocked 共用直接写入和暂存提交的冲突判据。绑定把写入权
@@ -342,13 +349,13 @@ func (ws *writeSet) commit(e *Execution) error {
 		if st == slotPending {
 			continue
 		}
-		var target *slot
+		var err error
 		if ws.outer != nil {
-			target = ws.outer.slotOf(en.ref)
+			err = ws.outer.slotOf(en.ref).resolve(st, v)
 		} else {
-			target = ws.executionTarget(e, en.ref)
+			err = ws.executionTarget(e, en.ref).publish(e, en.ref, st, v)
 		}
-		if err := target.resolve(st, v); err != nil {
+		if err != nil {
 			return fmt.Errorf("pulse: committing attempt output %s failed: %w", en.ref, err)
 		}
 	}

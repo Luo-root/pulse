@@ -184,7 +184,8 @@ func Join[T, O any](g *Graph, id, description string, ins []Key[T], out Key[O],
 //
 // 语义与手写 N 个 NewNode **完全一致**：
 //
-//   - 实例各自一个节点、各自 goroutine（并发上限仍由 WithMaxRunning 管）；
+//   - 各分片有独立的节点、运行上下文和输出，并发上限由 WithMaxRunning 管。
+//     默认各自启动 goroutine。WithExecWorkerReuse 允许普通分片在前一节点结束后复用协程；
 //   - 某个实例返回 NoValue() → **它整个节点以跳过收尾**，不是失败；下游 Join
 //     会在 `Batch.Missing()` 里看见它（这正是「部分产出」的正常表达）；
 //   - 任一实例返回 error → 首错取消整图（失败显式，糖不吞错）；

@@ -159,7 +159,8 @@ type RunCtx struct {
 	// lease 是本节点实际业务额度，Fork 与协作 Timeout 共享；流等待可暂时让位。
 	lease *runLease
 	// host 的等待上下文只活到一次 Receive；确认仍归这份 Execution 的活跃读取义务。
-	host bool
+	host   bool
+	worker bool // 仅可复用的业务工作协程持有派发位置，Fork 继承。
 	// message 只在显式有限消息尝试期间存在；普通 Retry 不改变粒度。
 	message *messageAttempt
 	// checkpointWrites 仅指完整节点链的可靠外帧，普通 Retry 的新帧不能放行流 I/O。
@@ -203,9 +204,12 @@ func newRunCtx(e *Execution, n *Node, parent context.Context) *RunCtx {
 		cancel:        cancel,
 		controlCtx:    control,
 		controlCancel: controlCancel,
-		advance:       &advanceLedger{},
 		streams:       &nodeStreams{exec: e, ctx: ctx},
 		lease:         &runLease{pool: e.lim},
+	}
+	// 普通直达节点没有可重入的 next。观察者还需要为手动调用的切面生成边界编号。
+	if e.observer != nil || e.checkpoint != nil || len(e.aspects) != 0 || (n != nil && len(n.aspects) != 0) {
+		rc.advance = &advanceLedger{}
 	}
 	if e.waits != nil {
 		rc.lease.owner = rc
@@ -463,7 +467,7 @@ func setRef(rc *RunCtx, ref keyRef, v any) error {
 	if err := rc.must(ref, true); err != nil {
 		return err
 	}
-	return rc.writeTarget(ref).resolveValue(v)
+	return rc.resolveOutput(ref, slotReady, v)
 }
 
 // Skip 将一条 Provide 标记为跳过。已就绪则冲突。
@@ -475,7 +479,15 @@ func skipRef(rc *RunCtx, ref keyRef) error {
 	if err := rc.must(ref, true); err != nil {
 		return err
 	}
-	return rc.writeTarget(ref).resolveSkip()
+	return rc.resolveOutput(ref, slotSkipped, nil)
+}
+
+func (rc *RunCtx) resolveOutput(ref keyRef, state slotState, value any) error {
+	target := rc.writeTarget(ref)
+	if rc.writes != nil {
+		return target.resolve(state, value)
+	}
+	return target.publish(rc.exec, ref, state, value)
 }
 
 // waitInput 仅在槽位确实未到达时登记。跨图绑定可能唤醒多次，仍属同一次读取。

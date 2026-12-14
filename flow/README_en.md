@@ -98,6 +98,18 @@ Use `Retry` or `WithMessageRetry` for a fixed interval. `RetryPolicy` adds error
 | Managed stream checkpoints | `CheckpointStreamHooks` provides persistence boundaries for managed streams. [Protocol and records](../internal/engine/checkpoint_stream.go) · [Shared Open and endpoint recovery](../internal/engine/checkpoint_stream_open.go) · [Send, acknowledgement, and completion](../internal/engine/checkpoint_stream_io.go) · [Message attempts and commit](../internal/engine/checkpoint_message.go) |
 | Events and queries | `Observer` receives lifecycle events and `AspectObserver` receives aspect events. `Graph.Topology` exposes the static graph and `Topology.Mermaid` renders it. `Execution.Snapshot` reads progress and `ReadOutput` reads declared outlets. [Events](../internal/engine/observer.go) · [Topology](../internal/engine/topology.go) · [Rendering](../internal/engine/mermaid.go) · [Snapshots and outputs](../internal/engine/snapshot.go) |
 
+## Reuse workers
+
+When ordinary nodes greatly outnumber the concurrency limit, ready nodes can take turns on workers owned by one execution. This call allows up to four concurrent business callbacks. If the graph already declares a positive `WithMaxRunning` limit, pass just `flow.WithExecWorkerReuse()`.
+
+```go
+err := g.Run(ctx, inputs, flow.WithExecMaxRunning(4), flow.WithExecWorkerReuse())
+```
+
+`Graph.NewExecution` accepts the same options. Each `FanOut` shard has a separate `RunCtx`, output and terminal state. Pass `pprof` labels in `ctx`. Workers restore them before each ordinary node. Use the default mode for callbacks that depend on goroutine identity or OS thread affinity.
+
+Children inherit the option. Mount steps, nodes with aspects and stream participants keep dedicated goroutines. Executions with an observer, graph-wide aspects, checkpoints or unlimited concurrency launch each node independently. `WithExecWaitTracking` works with worker reuse. [Lifecycle](../site/en/reference/lifecycle.md) · [Dispatch](../internal/engine/dispatch.go)
+
 ## Inspect waits
 
 Pass `flow.WithExecWaitTracking()` when creating an execution and inspect `exec.Snapshot().Waits`. Each entry has a `NodeID`, `Reason`, `Target`, and `Since`. A `running` producer with `stream_capacity` is waiting for room to send. Children inherit the option. Inspect each mount through `Child.Snapshot()`. Tracking is off by default. [Reasons and scope](../site/en/guide/observability.md)

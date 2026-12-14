@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -170,8 +171,12 @@ func Timeout(d time.Duration) Aspect {
 			}
 			child.ctx, child.controlCtx = ctx, control
 			errCh := make(chan error, 1)
-			go func() { errCh <- next(child) }()
+			go func() {
+				defer close(errCh)
+				errCh <- next(child)
+			}()
 			var err error
+			var returned bool
 			expired := false
 			reportDeadline := func() {
 				if !expired && context.Cause(ctx) == timeoutErr {
@@ -180,11 +185,15 @@ func Timeout(d time.Duration) Aspect {
 				}
 			}
 			select {
-			case err = <-errCh:
+			case err, returned = <-errCh:
 			case <-ctx.Done():
 				reportDeadline() // 自己的计时器确实触发，且内层可能还没有退出。
 				// ctx 已取消；不能在这里把内部 fail-fast 再转成可靠控制链的显式取消。
-				err = <-errCh // 等内层收干净，并保留期间捕获的真实失败
+				err, returned = <-errCh // 等内层收干净，并保留期间捕获的真实失败
+			}
+			if !returned {
+				// Goexit 只执行 defer。让退出继续展开到节点边界，避免外层 Retry 重跑。
+				runtime.Goexit()
 			}
 			reportDeadline() // 两个 channel 同时就绪时，仍以独立 cause 判定本层事实。
 			// 清理取消不能覆盖已经捕获的 panic / 可靠失败，两条 select 路径共用此判据。

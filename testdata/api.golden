@@ -540,6 +540,7 @@ func WithExecCheckpoint(scope string, hooks CheckpointHooks) ExecOption
 func WithExecMaxRunning(n int) ExecOption
 func WithExecObserver(o Observer) ExecOption
 func WithExecWaitTracking() ExecOption
+func WithExecWorkerReuse() ExecOption
 func WithMaxRunning(n int) Option
 func WithMermaidSnapshot(s *Snapshot) MermaidOption
 func WithMessageHandling(opts ...MessageOption) StreamOption

@@ -133,18 +133,25 @@ func (g *Graph) problemsStreamModelLocked(at string, chain mountChain, capacity 
 // 不复制未使用端口；Validate / Start 的 assemblyMu 保证整个检查版本一致。
 func (g *Graph) needsWaitTreeLocked() bool {
 	for _, n := range g.nodes {
-		if n.child != nil || n.streamKind != "" {
+		if n.needsWaitTree() {
 			return true
 		}
-		for _, ref := range n.requires {
-			if isLiveStreamType(ref.typ) {
-				return true
-			}
+	}
+	return false
+}
+
+func (n *Node) needsWaitTree() bool {
+	if n.child != nil || n.streamKind != "" {
+		return true
+	}
+	for _, ref := range n.requires {
+		if isLiveStreamType(ref.typ) {
+			return true
 		}
-		for _, ref := range n.provides {
-			if isLiveStreamType(ref.typ) {
-				return true
-			}
+	}
+	for _, ref := range n.provides {
+		if isLiveStreamType(ref.typ) {
+			return true
 		}
 	}
 	return false

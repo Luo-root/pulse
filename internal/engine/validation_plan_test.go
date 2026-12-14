@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,39 @@ import (
 
 	"github.com/Luo-root/pulse/fault"
 )
+
+func TestDispatchPlanUsesDeclaredKeysOfSealedChild(t *testing.T) {
+	root := mustNew(t, t.Context(), "root")
+	child := mustNew(t, t.Context(), "child")
+	in, first, second := NewKey[int]("in"), NewKey[int]("first"), NewKey[int]("second")
+	if err := child.DeclareInput(NewPort(in)); err != nil {
+		t.Fatal(err)
+	}
+	mustAdd(t, child, NewNode("both", "", Requires(first, second, in), nil, nil))
+	mustAdd(t, child, NewNode("writer", "", nil, Provides(first, second), nil))
+	mustAdd(t, child, NewNode("also-first", "", Requires(in, first), nil, nil))
+	if err := Sub(root, "mount", "", []SubBind{Fix(in, 42)}, child); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Validate().Err(); err != nil {
+		t.Fatal(err)
+	}
+	if root.dispatch != nil || child.dispatch != nil {
+		t.Fatal("校验提前构建了调度索引")
+	}
+	child.mu.Lock()
+	plan := child.dispatchPlanLocked()
+	again := child.dispatchPlanLocked()
+	child.mu.Unlock()
+	if plan != again {
+		t.Fatal("同一封口定义应复用调度索引")
+	}
+	for name, want := range map[string][]int{"in": {0, 2}, "first": {0, 2}, "second": {0}, "unknown": nil} {
+		if got := plan.readers(name); !slices.Equal(got, want) || len(got) != cap(got) {
+			t.Fatalf("键 %q 的读者为 %v，容量 %d，期望 %v", name, got, cap(got), want)
+		}
+	}
+}
 
 func TestValidationPlanFixedSkipModes(t *testing.T) {
 	for _, cut := range []bool{false, true} {
