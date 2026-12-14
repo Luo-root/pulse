@@ -726,8 +726,17 @@ type streamOperation struct {
 	gate chan struct{}
 }
 
-func (o *streamOperation) lock(rc *RunCtx) error {
+func (o *streamOperation) tryLock() bool {
 	o.once.Do(func() { o.gate = make(chan struct{}, 1) })
+	select {
+	case o.gate <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (o *streamOperation) lock(rc *RunCtx) error {
 	ctx := context.Background()
 	if rc != nil {
 		ctx = rc.Context()
@@ -735,10 +744,8 @@ func (o *streamOperation) lock(rc *RunCtx) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	select {
-	case o.gate <- struct{}{}:
+	if o.tryLock() {
 		return nil
-	default:
 	}
 	wait := func(ctx context.Context) error {
 		select {

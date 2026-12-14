@@ -1374,6 +1374,31 @@ func TestManagedStopRacesFinishWithBlockedSend(t *testing.T) {
 	}
 }
 
+func TestManagedAckContendedGatePreservesDelivery(t *testing.T) {
+	writer, stream, _, rc := managedTestEndpoint[int](t, 1)
+	pool := newLimiter(1)
+	rc.lease = &runLease{pool: pool}
+	managedTestOK(t, rc.lease.acquire(rc.ctx))
+	defer rc.lease.release()
+	managedTestOK(t, writer.Send(42))
+	delivery, err := stream.Receive(rc)
+	managedTestOK(t, err)
+	managedTestOK(t, stream.state.operation.lock(nil))
+	unlock := sync.OnceFunc(stream.state.operation.unlock)
+	defer unlock()
+	result := make(chan error, 1)
+	go func() { result <- delivery.Ack() }()
+	// 取到唯一额度证明 Ack 已经让位。持门期间仍能检查状态，消息尚未确认。
+	managedTestOK(t, pool.acquire(rc.ctx))
+	before := stream.Snapshot()
+	pool.release()
+	unlock()
+	managedTestOK(t, managedTestResult(t, rc.ctx, result))
+	if after := stream.Snapshot(); before.InFlight != 1 || before.AckedThrough != 0 || after.InFlight != 0 || after.AckedThrough != 1 {
+		t.Fatalf("before=%+v, after=%+v", before, after)
+	}
+}
+
 func TestManagedAckNackAndStopFinishRaces(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		writer, stream, writerRC, readerRC := managedTestEndpoint[int](t, 1)
