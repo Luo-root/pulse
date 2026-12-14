@@ -56,16 +56,22 @@ jobs:
           }
           root='github.com/Luo-root/pulse'
           engine="$root/internal/engine"
+          scheduler="$engine/scheduler"
           fault="$root/fault"
           flow="$root/flow"
           check_deps ./fault
-          check_deps ./internal/engine "$fault"
-          check_deps ./flow "$engine" "$fault"
-          check_deps . "$flow" "$engine" "$fault"
-          check_deps ./observe "$flow" "$engine" "$fault"
-          check_deps ./yaml "$root" "$flow" "$engine" "$fault" 'gopkg.in/yaml.v3'
+          check_deps ./internal/engine/scheduler
+          check_deps ./internal/engine "$scheduler" "$fault"
+          check_deps ./flow "$engine" "$scheduler" "$fault"
+          check_deps . "$flow" "$engine" "$scheduler" "$fault"
+          check_deps ./observe "$flow" "$engine" "$scheduler" "$fault"
+          check_deps ./yaml "$root" "$flow" "$engine" "$scheduler" "$fault" 'gopkg.in/yaml.v3'
           for pkg in . ./flow ./observe ./yaml; do
             imports="$(go list -f '{{join .Imports " "}}' "$pkg")"
+            if [[ " $imports " == *" $scheduler "* ]]; then
+              printf '%s 绕过引擎直接依赖调度队列\n' "$pkg" >&2
+              exit 1
+            fi
             if [[ "$pkg" != . && "$pkg" != ./flow && " $imports " == *" $engine "* ]]; then
               printf '%s 绕过公开入口直接依赖引擎\n' "$pkg" >&2
               exit 1

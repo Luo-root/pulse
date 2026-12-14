@@ -60,8 +60,10 @@ type Execution struct {
 	seeded map[string]struct{}
 	// mounted 的定义已由父执行在整树装配边界内检查并封口；不能把它从挂载环境
 	// 拆出来重判流读者，否则父侧真实消费者会在 child.Start 时凭空消失。
-	mounted     bool
-	hostReaders map[string]keyRef // 仅在 assemblyMu + graph.mu + e.mu 内登记根宿主读取者
+	mounted      bool
+	hostReaders  map[string]keyRef // 仅在 assemblyMu + graph.mu + e.mu 内登记根宿主读取者
+	reuseWorkers bool
+	dispatch     *dispatch
 
 	mu      sync.Mutex
 	started bool
@@ -143,8 +145,10 @@ func (g *Graph) newExecution(ctx, control context.Context, mount string, parent 
 		controlCtx:    controlCtx,
 		controlCancel: controlCancel,
 		mounted:       parent != nil,
+		reuseWorkers:  cfg.reuseWorkers,
 	}
 	if parent != nil {
+		e.reuseWorkers = parent.reuseWorkers
 		e.hostCtx = parent.hostCtx
 		e.site.Path = joinPath(parent.site.Path, mount)
 		e.observer = parent.observer
@@ -382,8 +386,12 @@ func (e *Execution) start(bindOutputs func() error) error {
 	for _, ref := range hostReaders {
 		go e.runHostStreamReader(ref) // 只等待义务终结，不消费消息，也不产生节点事件。
 	}
-	for _, n := range nodes {
-		go e.runNode(n)
+	if e.dispatch != nil {
+		e.dispatch.start()
+	} else {
+		for _, n := range nodes {
+			go e.runNode(n, false)
+		}
 	}
 	return nil
 }
@@ -456,6 +464,9 @@ func (e *Execution) prepareStart(bindOutputs func() error) (nodes []*Node, hostR
 	// 图已封口，节点顺序固定。每份执行只分配自己的状态。
 	nodes = g.nodes
 	e.states = make([]nodeRuntime, len(nodes))
+	if e.reuseWorkers && len(nodes) > 1 && e.lim != nil && e.observer == nil && e.checkpoint == nil && len(e.aspects) == 0 {
+		e.dispatch = newDispatch(e, g.dispatchPlanLocked())
+	}
 	hostReaders = make([]keyRef, 0, len(e.hostReaders))
 	for _, ref := range e.hostReaders {
 		hostReaders = append(hostReaders, ref)
@@ -547,6 +558,10 @@ func (e *Execution) Wait() error {
 	err, reason := e.err, e.errReason
 	e.mu.Unlock()
 	e.finishOnce.Do(func() {
+		// 所有工作协程和取消回调都已会合，保留执行快照时释放队列与等待游标。
+		if e.dispatch != nil {
+			e.dispatch = nil
+		}
 		// 图级终态只会是 completed / failed / canceled：跳过是节点级的事实
 		// （fail 不收跳过，Err 也不含它），升不到这一层。
 		e.notify(func(o Observer) { o.OnGraphFinished(e.site, reason, err) })
@@ -664,13 +679,27 @@ type ExecOption func(*execConfig)
 // execConfig 是一次运行的覆盖项；每项都带一个「给了没有」的标记，
 // 否则零值（nil 出口、0 名额）分不出「没给」与「给了零值」。
 type execConfig struct {
-	trackWaits  bool
-	observer    Observer
-	observerSet bool
-	maxRunning  int
-	quotaSet    bool
-	aspects     []Aspect
-	checkpoint  *checkpointConfig
+	reuseWorkers bool
+	trackWaits   bool
+	observer     Observer
+	observerSet  bool
+	maxRunning   int
+	quotaSet     bool
+	aspects      []Aspect
+	checkpoint   *checkpointConfig
+}
+
+// WithExecWorkerReuse 允许本次执行及子执行在节点收尾后复用工作协程。
+// 配合正数 WithMaxRunning 或 WithExecMaxRunning 使用。普通节点在全部输入到达后
+// 才参与派发，业务额度仍由原名额表控制。每个节点有独立的 RunCtx、写入与终态。
+//
+// 观察者、图级切面和检查点需要从输入等待之前进入节点栈，所在执行逐节点启动。
+// 子图挂载步骤、带切面的节点和流参与者也各自启动，同层的普通节点仍可复用。
+//
+// 复用的协程在进入每个节点时采用执行 context 的 pprof 标签。请把标签随
+// NewExecution 或 Run 的 ctx 传入。依赖协程身份或线程绑定的业务应使用默认模式。
+func WithExecWorkerReuse() ExecOption {
+	return func(c *execConfig) { c.reuseWorkers = true }
 }
 
 // WithExecWaitTracking 为本次执行及其子执行记录引擎可见的等待，供 Snapshot.Waits 查询。

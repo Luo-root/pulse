@@ -28,11 +28,25 @@ Topology remains a non-atomic sample across individual graph layers. If an open 
 
 `NewExecution(ctx, in, opts...)` creates an execution and copies input entries. It checks that every external input required by a node has a value or explicit skip. Effective configuration is fixed at creation; subsequent input entry changes do not affect it.
 
-Start rechecks per-run inputs against the current definition before sealing. On success, it synchronously emits GraphStarted and then launches node goroutines. Start may succeed once only; a second call returns ErrGraphStarted. Rejected startup sets no started flag and emits no start event. Correct a repairable structure and retry startup, or create a new execution when more input data is required.
+Start rechecks per-run inputs against the current definition before sealing. On success, it synchronously emits GraphStarted and then submits nodes. Start may succeed once only. A second call returns ErrGraphStarted. Rejected startup sets no started flag and emits no start event. Correct a repairable structure and retry startup, or create a new execution when more input data is required.
 
 Wait requires successful Start, otherwise returning ErrGraphNotStarted. It waits for all nodes plus required host stream reading groups registered before Start to complete and Ack or explicitly Stop, and joins registered reliable stream work. It then latches the result, emits GraphFinished, and releases the context. Checkpoint mode gives priority to the tree's first CheckpointError already latched at this boundary and marks the graph failed; otherwise the ordinary first error or real cancellation remains. Err and graph observation reuse this final result. Each child applies the same rule at its own finalization boundary; another execution's later failure does not rewrite an established result. Wait does not drain for the host. For host-only streams, use NewExecution → SubscribeStream → Start, consume and acknowledge, then Wait. Concurrent or repeated Wait calls return the same result and all wait for GraphFinished to return. Cleanup cancellation does not turn success into cancellation.
 
 With Start but no Wait, the graph snapshot remains running even after nodes finish, and no GraphFinished is emitted. Cancel signals cancellation and does not replace Wait.
+
+## Worker reuse
+
+By default, each node starts in its own goroutine. `g.Run(ctx, in, flow.WithExecMaxRunning(4), flow.WithExecWorkerReuse())` allows ready ordinary nodes to reuse workers. `NewExecution` accepts the same options. Children inherit the choice and apply it using their own effective limit and execution settings.
+
+| Condition | Dispatch |
+| --- | --- |
+| Positive limit, multiple nodes and eligible execution | Workers take ordinary nodes after all inputs arrive. Each node gets a separate context. A worker can take another shard after the previous one finishes. |
+| Subgraph mount, node aspect, native or managed stream participant | Each such node starts independently. Other ordinary nodes in the same execution can reuse workers. |
+| Unlimited concurrency, single node, observer, graph or execution aspects, checkpoints | All nodes at this level start independently to preserve callbacks, control boundaries and recovery before the input gate. |
+
+The limit applies to concurrent business callbacks. Skip propagation, cooperative waits that release a permit, and child executions may require additional goroutines. Wait tracking can report missing inputs or quota waits for queued nodes.
+
+Workers restore `pprof` labels from the context passed to `Run` or `NewExecution`. Use the default mode if you depend on labels set only on the calling goroutine, goroutine identity or thread affinity. A node that calls `runtime.Goexit` fails the execution. The exit propagates through `Timeout` and `Retry`. Checkpointed execution records a checkpoint error.
 
 ## Graph, node, and slot states
 

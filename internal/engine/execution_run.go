@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"runtime/pprof"
 	"sync"
 	"sync/atomic"
 
@@ -127,7 +128,7 @@ func (e *Execution) acquire(ctx context.Context) error { return e.lim.acquire(ct
 // release 归还名额。没占过、或名额表无限，都安全。
 func (e *Execution) release() { e.lim.release() }
 
-func (e *Execution) runNode(n *Node) {
+func (e *Execution) runNode(n *Node, worker bool) {
 	defer e.wg.Done()
 	if r, ok := e.restored[n]; ok {
 		if err := e.restoreCheckpointStreams(n); err != nil {
@@ -144,87 +145,123 @@ func (e *Execution) runNode(n *Node) {
 	}
 
 	rc := newRunCtx(e, n, e.ctx)
+	rc.worker = worker
 	defer rc.Cancel()
-
-	// 每节点生命周期事件至多一次（防 Retry 双打点）。
-	var waited, ran atomic.Bool
-	emitWaiting := func() {
-		if waited.CompareAndSwap(false, true) {
-			e.recordNodeState(n, NodeStatusWaiting, nil)
-			e.notify(func(o Observer) { o.OnNodeWaiting(e.site, n.id) })
+	// Goexit 会运行 defer，但不会像 panic 那样被 recover 转成返回值。
+	// 节点必须先锁存失败并取消未派发的读者，才能让本协程退出。
+	returned := false
+	defer func() {
+		if !returned {
+			e.abortNode(n, rc)
 		}
+	}()
+	if worker {
+		pprof.SetGoroutineLabels(e.ctx)
 	}
-	emitRunning := func() {
-		if ran.CompareAndSwap(false, true) {
-			e.recordNodeState(n, NodeStatusRunning, nil)
-			e.notify(func(o Observer) { o.OnNodeRunning(e.site, n.id) })
-		}
-	}
-
-	// 切面覆盖「等输入 + 执行」整段，这样 Timeout 能打断 Wait。
-	// MaxRunning 只在即将执行用户 Run 时占用。
-	// 生命周期埋点在最内层核心逻辑中：Retry 重入时靠门闩只发一次。
-	chain := buildChain(append(append([]Aspect{}, e.aspects...), n.aspects...), func(rc *RunCtx) (err error) {
-		// 推进闸：同一个节点执行上下文里 `next()` 只允许成功推进一次——`Retry` 每试都开
-		// 新的尝试边界，所以它的重入放行；用户自己写的重试切面开不了边界，第二次推进
-		// 当场拒（见 beginAdvance）。判据在最内层，所以**所有**节点（含挂子图那一步）
-		// 共用同一处，不各写一套。
-		if err := rc.beginAdvance(); err != nil {
-			return err
-		}
-		defer func() { rc.endAdvance(err) }()
-		emitWaiting()
-		// Sub 是结构组合，父 Requires 只声明接线来源；每个子节点用自己的门
-		// 等待相应输入。无关晚输入或全 skip 都不能阻止其它子节点启动。
-		if !n.sub {
-			skipped, err := awaitAll(rc, n.requires)
-			if err != nil {
-				return err
-			}
-			// 到几个收几个：全输入都 skip 才跳过；源节点照常执行。
-			if len(n.requires) > 0 && len(skipped) == len(n.requires) {
-				return fault.NoValue(skipped...)
-			}
-		}
-		if err := e.contextErr(rc.ctx); err != nil {
-			return err
-		}
-		// 挂子图那一步**不吃名额**：它整段（取值 + 子图 + 桥回）都在等子图跑完，
-		// 占着名额就等于把父侧额度锁在「等」上——名额共享之后那就是死锁
-		// （限额 ≤ 嵌套深度时必现，实测见 .workbase/probe-sharedsem）。
-		if !n.sub {
-			if err := rc.lease.acquire(rc.ctx); err != nil {
-				return err
-			}
-			defer rc.lease.release()
-		}
-		emitRunning()
-		if n.run != nil {
-			// 等待名额或执行观察回调期间宿主也可能取消。进入业务前再采样一次。
-			if err := e.contextErr(rc.ctx); err != nil {
-				return err
-			}
-			return invokeNode(rc, n.run)
-		}
-		return nil
-	})
 
 	var err error
-	if e.checkpoint != nil {
-		var confirmed NodeFinishReason
-		err, confirmed = e.runCheckpointChain(n, rc, chain)
-		if confirmed != "" {
-			// 可靠路径已检查读取义务、收敛输出并安装写端终态；确认后只复用
-			// 同一结论，不能重查用户 error 再推翻已保存的成功/跳过。
-			e.finishNode(n, confirmed, err)
-			return
-		}
+	var confirmed NodeFinishReason
+	if len(e.aspects) == 0 && len(n.aspects) == 0 && e.checkpoint == nil {
+		// 直达节点体的入口只有一次，省去闭包、重入记录和事件计数器。
+		err = e.advanceNode(n, rc, nil)
 	} else {
-		err = e.classifyFailure(chain(rc))
+		err, confirmed = e.runNodeChain(n, rc)
 	}
-	// 流归实际写端的完整链所有，必须在 Aspect / checkpoint 返回后终结；
-	// 子写端不能拖到祖先 Sub.Wait 才结束，否则下游无法把完成信号送回子图。
-	err = rc.finishStreams(err)
+	if confirmed != "" {
+		// 可靠收尾已安装写端终态。沿用已保存的结论，避免再次检查用户错误。
+		e.finishNode(n, confirmed, err)
+	} else {
+		if err != nil && worker {
+			// 业务已归还额度，用户的 Is/As/Unwrap 可以等待已收到输出的下游。
+			e.dispatch.park()
+			defer e.dispatch.resume()
+		}
+		if e.checkpoint == nil {
+			err = e.classifyFailure(err)
+		}
+		// 流归实际写端的完整链所有，必须在切面和检查点返回后才终结。
+		e.finishNodeResult(n, rc, rc.finishStreams(err))
+	}
+	returned = true
+}
+
+func (e *Execution) abortNode(n *Node, rc *RunCtx) {
+	e.mu.Lock()
+	status := e.states[e.graph.nodeIDs[n.id]].status
+	e.mu.Unlock()
+	if status != "" && status != NodeStatusWaiting && status != NodeStatusRunning {
+		return // Finished 回调退出，节点已收尾。
+	}
+	err := fmt.Errorf("pulse: node %q exited without returning (runtime.Goexit)", n.id)
+	if e.checkpoint != nil {
+		err = e.stopCheckpoint("node exit", err)
+	}
+	e.finishNodeResult(n, rc, rc.finishStreams(err))
+}
+
+// 切面覆盖输入等待，重试重入时共用本节点的事件门闩。
+type nodeEvents struct {
+	waited atomic.Bool
+	ran    atomic.Bool
+}
+
+func (e *Execution) runNodeChain(n *Node, rc *RunCtx) (error, NodeFinishReason) {
+	var events nodeEvents
+	chain := buildChain(append(append([]Aspect{}, e.aspects...), n.aspects...), func(next *RunCtx) (err error) {
+		if err := next.beginAdvance(); err != nil {
+			return err
+		}
+		defer func() { next.endAdvance(err) }()
+		return e.advanceNode(n, next, &events)
+	})
+	if e.checkpoint != nil {
+		return e.runCheckpointChain(n, rc, chain)
+	}
+	return chain(rc), ""
+}
+
+// advanceNode 是直接调用和切面推进的共同入口。只有进入业务才申请额度。
+func (e *Execution) advanceNode(n *Node, rc *RunCtx, events *nodeEvents) error {
+	if !rc.worker && (events == nil || events.waited.CompareAndSwap(false, true)) {
+		e.recordNodeState(n, NodeStatusWaiting, nil)
+		e.notify(func(o Observer) { o.OnNodeWaiting(e.site, n.id) })
+	}
+	// 挂载的输入门在子节点上。工作协程已在派发时核对所有输入，
+	// 全跳过走原等待入口以保留跳过的键名。
+	if !n.sub && !rc.worker {
+		skipped, err := awaitAll(rc, n.requires)
+		if err != nil {
+			return err
+		}
+		if len(n.requires) > 0 && len(skipped) == len(n.requires) {
+			return fault.NoValue(skipped...)
+		}
+	}
+	if err := e.contextErr(rc.ctx); err != nil {
+		return err
+	}
+	// 挂载只负责接线与等待子图，持额会阻塞子节点。
+	if !n.sub {
+		if err := rc.lease.acquire(rc.ctx); err != nil {
+			return err
+		}
+		defer rc.lease.release()
+	}
+	if events == nil || events.ran.CompareAndSwap(false, true) {
+		e.recordNodeState(n, NodeStatusRunning, nil)
+		e.notify(func(o Observer) { o.OnNodeRunning(e.site, n.id) })
+	}
+	if n.run == nil {
+		return nil
+	}
+	// 等待名额或执行观察回调期间宿主也可能取消。
+	if err := e.contextErr(rc.ctx); err != nil {
+		return err
+	}
+	return invokeNode(rc, n.run)
+}
+
+func (e *Execution) finishNodeResult(n *Node, rc *RunCtx, err error) {
 	err, reason := e.failResult(err)
 	e.settleUnwritten(n, rc)
 	e.finishNode(n, reason, err)
@@ -246,7 +283,7 @@ func (e *Execution) settleUnwritten(n *Node, rc *RunCtx) {
 		if rc.hasOutputSource(k) {
 			continue
 		}
-		_ = rc.writeTarget(k).resolveSkip()
+		_ = rc.resolveOutput(k, slotSkipped, nil)
 	}
 }
 
@@ -426,6 +463,10 @@ func (rc *RunCtx) waitStream(wait func(context.Context) error) error {
 	}
 	if !parked {
 		return wait(rc.ctx)
+	}
+	if rc.worker {
+		rc.exec.dispatch.park()
+		defer rc.exec.dispatch.resume()
 	}
 	defer func() {
 		if err := rc.lease.resume(rc.ctx); err != nil {

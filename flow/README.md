@@ -98,6 +98,18 @@ func run(ctx context.Context) error {
 | 受管流检查点 | `CheckpointStreamHooks` 提供受管流的持久化边界。 [协议与记录](../internal/engine/checkpoint_stream.go) · [共享 Open 与端点恢复](../internal/engine/checkpoint_stream_open.go) · [发送、确认与收尾](../internal/engine/checkpoint_stream_io.go) · [消息尝试与提交](../internal/engine/checkpoint_message.go) |
 | 事件与查询 | `Observer` 接收生命周期事件，`AspectObserver` 接收切面事件。`Graph.Topology` 提供静态图，`Topology.Mermaid` 可将其渲染为 Mermaid。`Execution.Snapshot` 读取进度，`ReadOutput` 读取声明出口。 [事件](../internal/engine/observer.go) · [拓扑](../internal/engine/topology.go) · [渲染](../internal/engine/mermaid.go) · [快照与输出](../internal/engine/snapshot.go) |
 
+## 复用工作协程
+
+普通节点数量远多于并发额度时，可以让就绪的节点依次使用本次执行的工作协程。下面的执行最多同时运行 4 个业务回调。图已声明正数 `WithMaxRunning` 时，调用方只需传 `flow.WithExecWorkerReuse()`。
+
+```go
+err := g.Run(ctx, inputs, flow.WithExecMaxRunning(4), flow.WithExecWorkerReuse())
+```
+
+`Graph.NewExecution` 接受同一组选项。每个 `FanOut` 分片都有自己的 `RunCtx`、输出和终态。把 `pprof` 标签放到传入的 `ctx` 上，工作协程每次进入普通节点都会恢复这些标签。依赖独立协程或线程绑定的业务使用默认启动方式。
+
+子图继承复用选项。挂载步骤、带切面的节点和流参与者各自启动。启用观察者、图级切面、检查点或无限额度的执行逐节点启动。`WithExecWaitTracking` 可以与复用同时开启。[执行条件与收尾](../site/reference/lifecycle.md) · [调度实现](../internal/engine/dispatch.go)
+
 ## 定位执行等待
 
 创建执行时传入 `flow.WithExecWaitTracking()`，从 `exec.Snapshot().Waits` 查看当前等待。每项包含 `NodeID`、`Reason`、`Target` 和 `Since`。例如 `running` 节点的 `stream_capacity` 表示正等待发送容量。子执行继承设置，通过 `Child.Snapshot()` 查看相应挂载位置。默认关闭跟踪。[等待原因与边界](../site/guide/observability.md)
