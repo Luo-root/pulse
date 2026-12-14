@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -14,6 +15,77 @@ import (
 
 	"github.com/Luo-root/pulse/fault"
 )
+
+func TestStreamSourceRequiresWriter(t *testing.T) {
+	g := mustNew(t, t.Context(), "source")
+	in, out := NewKey[Stream[int]]("in"), NewKey[Stream[int]]("out")
+	sink := func(*RunCtx, int) error { return nil }
+	for _, opt := range []StreamOption{WithStreamSource("orders", true), WithStreamSource("", false)} {
+		for _, err := range []error{
+			ConsumeStream(g, "reader", "", out, sink, opt),
+			Consume(g, "reader", "", NewKey[<-chan int]("native"), sink, opt),
+		} {
+			if err == nil || !strings.Contains(err.Error(), "WithStreamSource") || !strings.Contains(err.Error(), "ProduceStream") {
+				t.Fatalf("source on reader: %v", err)
+			}
+		}
+	}
+	managedTestOK(t, ProduceStream(g, "producer", "", in, func(_ *RunCtx, w *StreamWriter[int]) error {
+		return w.Send(42)
+	}, WithStreamSource("orders", true)))
+	managedTestOK(t, TeeStream(g, "tee", "", in, Keys(out), WithStreamSource("copy", true)))
+	managedTestOK(t, ConsumeStream(g, "reader", "", out, sink))
+	managedTestOK(t, g.Run(t.Context(), Inputs{}))
+}
+
+func TestProduceStreamCancellationDuringOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	host := delayedHostContext{Context: ctx, done: make(chan struct{}), release: make(chan struct{})}
+	defer close(host.release)
+	g := mustNew(t, host, "source")
+	key := NewKey[Stream[int]]("out")
+	managedTestOK(t, g.DeclareOutput(NewPort(key)))
+	hooks := checkpointStreamTestHooks(new(checkpointProbe))
+	open := hooks.StreamHooks.Open
+	hooks.StreamHooks.Open = func(ctx context.Context, request CheckpointStreamOpen) (CheckpointStreamRecord, error) {
+		record, err := open(ctx, request)
+		cancel()
+		close(host.done)
+		return record, err
+	}
+	calls := 0
+	managedTestOK(t, ProduceStream(g, "producer", "", key, func(*RunCtx, *StreamWriter[int]) error {
+		calls++
+		return nil
+	}, WithStreamSource("source", true)))
+	e, err := g.NewExecution(host, Inputs{}, WithExecCheckpoint("root", hooks))
+	managedTestOK(t, err)
+	defer e.Cancel()
+	defer time.AfterFunc(5*time.Second, e.Cancel).Stop()
+	_, err = SubscribeStream(e, key)
+	managedTestOK(t, err)
+	managedTestOK(t, e.Start())
+	err = e.Wait()
+	state, _ := e.slotOf(key.asRef()).snapshot()
+	if !errors.Is(err, context.Canceled) || calls != 0 || state != slotReady {
+		t.Fatalf("Wait=%v, calls=%d, state=%v", err, calls, state)
+	}
+}
+
+func TestTeeExplicitEmptySourceCannotClaimResumability(t *testing.T) {
+	g := mustNew(t, t.Context(), "tee-source")
+	in, out := NewKey[Stream[int]]("in"), NewKey[Stream[int]]("out")
+	managedTestOK(t, ProduceStream(g, "source", "", in, func(*RunCtx, *StreamWriter[int]) error {
+		return nil
+	}, WithStreamSource("source", false)))
+	managedTestOK(t, TeeStream(g, "tee", "", in, Keys(out), WithStreamSource("", false)))
+	managedTestOK(t, ConsumeStream(g, "sink", "", out, func(*RunCtx, int) error { return nil }))
+	err := g.Run(checkpointTestContext(t), Inputs{}, WithExecCheckpoint("root", checkpointStreamTestHooks(new(checkpointProbe))))
+	if !isCheckpointFailure(err) || !strings.Contains(err.Error(), "WithStreamSource") {
+		t.Fatalf("empty source: %v", err)
+	}
+}
 
 func TestStreamSugarMessageOptionCopies(t *testing.T) {
 	caller := []MessageOption{WithMessageRetry(2, 0)}

@@ -1069,6 +1069,78 @@ func TestWaitCancelDuringHostSample(t *testing.T) {
 	}
 }
 
+func TestHostCancellationBeforeNodeAdmission(t *testing.T) {
+	for _, checkpoint := range []bool{false, true} {
+		for _, phase := range []string{"before-start", "quota", "running-callback"} {
+			t.Run(fmt.Sprintf("checkpoint=%t/%s", checkpoint, phase), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				host := delayedHostContext{Context: ctx, done: make(chan struct{}), release: make(chan struct{})}
+				defer close(host.release)
+				stop := func() { cancel(); close(host.done) }
+				calls := 0
+				g := mustNew(t, host, "admission", WithMaxRunning(1))
+				mustAdd(t, g, NewNode("work", "", nil, nil, func(*RunCtx) error {
+					calls++
+					return nil
+				}))
+				var reason NodeFinishReason
+				opts := []ExecOption{WithExecWaitTracking(), WithExecObserver(ObserverFunc{
+					Running: func(Site, string) {
+						if phase == "running-callback" {
+							stop()
+						}
+					},
+					Finished: func(_ Site, _ string, r NodeFinishReason, _ error) { reason = r },
+				})}
+				if checkpoint {
+					opts = append(opts, WithExecCheckpoint("root", new(checkpointProbe).hooks()))
+				}
+				e, err := g.NewExecution(host, Inputs{}, opts...)
+				managedTestOK(t, err)
+				defer e.Cancel()
+				defer time.AfterFunc(5*time.Second, e.Cancel).Stop()
+				switch phase {
+				case "before-start":
+					stop()
+				case "quota":
+					managedTestOK(t, e.acquire(ctx))
+				}
+				managedTestOK(t, e.Start())
+				if phase == "quota" {
+					snapshotWait(t, e, "work", WaitQuota, "")
+					stop()
+					e.release()
+				}
+				if err := e.Wait(); !errors.Is(err, context.Canceled) || calls != 0 || reason != NodeCanceled || len(e.lim.sem) != 0 {
+					t.Fatalf("Wait=%v, calls=%d, node=%s, held=%d", err, calls, reason, len(e.lim.sem))
+				}
+			})
+		}
+	}
+}
+
+func TestAspectOptionsCaptureListWhenCreated(t *testing.T) {
+	var order string
+	mark := func(label string) Aspect {
+		return func(rc *RunCtx, next func(*RunCtx) error) error {
+			order += label
+			return next(rc)
+		}
+	}
+	list := []Aspect{mark("A")}
+	graphOpt, execOpt := WithAspects(list...), WithExecAspects(list...)
+	list[0] = mark("B")
+	for range 2 {
+		order = ""
+		g := mustNew(t, t.Context(), "options", graphOpt, nil, WithAspects(mark("G")))
+		mustAdd(t, g, NewNode("work", "", nil, nil, nil, mark("N")))
+		if err := g.Run(t.Context(), Inputs{}, execOpt, nil, WithExecAspects(mark("E"))); err != nil || order != "AGAEN" {
+			t.Fatalf("order=%q err=%v", order, err)
+		}
+	}
+}
+
 func TestHostCancellationBeforeExecutionNotification(t *testing.T) {
 	for _, mode := range []string{"empty", "ordinary", "retry", "checkpoint", "mixed"} {
 		t.Run(mode, func(t *testing.T) {

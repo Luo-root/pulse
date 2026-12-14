@@ -51,12 +51,17 @@ func (e *Execution) classifyResult(err error) (error, NodeFinishReason) {
 	return err, reason
 }
 
-// 宿主可能已经唤醒业务函数，而派生的执行和节点取消通知仍在路上。
+// 宿主取消可能尚未传到派生域。宿主 Err 也可能重入 Cancel，因此先调用它，
+// 最后复核本层状态，保留本层已有的超时或取消原因。调用方不能持有状态锁。
 func (e *Execution) contextErr(ctx context.Context) error {
-	if err := ctx.Err(); err != nil || e.hostCtx == nil {
+	var hostErr error
+	if e.hostCtx != nil {
+		hostErr = e.hostCtx.Err()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return e.hostCtx.Err()
+	return hostErr
 }
 
 // cancellationResult 为图级取消补充原因，保留节点错误和标准取消判据。
@@ -181,8 +186,8 @@ func (e *Execution) runNode(n *Node) {
 				return fault.NoValue(skipped...)
 			}
 		}
-		if rc.ctx.Err() != nil {
-			return rc.ctx.Err()
+		if err := e.contextErr(rc.ctx); err != nil {
+			return err
 		}
 		// 挂子图那一步**不吃名额**：它整段（取值 + 子图 + 桥回）都在等子图跑完，
 		// 占着名额就等于把父侧额度锁在「等」上——名额共享之后那就是死锁
@@ -195,6 +200,10 @@ func (e *Execution) runNode(n *Node) {
 		}
 		emitRunning()
 		if n.run != nil {
+			// 等待名额或执行观察回调期间宿主也可能取消。进入业务前再采样一次。
+			if err := e.contextErr(rc.ctx); err != nil {
+				return err
+			}
 			return invokeNode(rc, n.run)
 		}
 		return nil

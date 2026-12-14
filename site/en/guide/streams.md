@@ -112,7 +112,7 @@ All take `g, id, description, ...` and use the ordinary `NewNode` chain. `flow.W
 
 Read `g.Validate().Warnings` after assembly to check for conditional managed-stream wait cycles. A `ConsumeStream` in a child graph can read one `TeeStream` branch to EOF while the other branch's reader waits for an ordinary `Out` that is published after the child finishes. If the second branch fills its buffer, the Tee can stall and leave the child and reader waiting for each other. The warning lists the mount paths and keys involved. The same wiring can complete when the messages fit in the buffer or a consumer stops early enough, so `Validate` and `Start` allow this topology.
 
-`flow.WithMessageHandling(flow.WithMessageRetry(3, 0), flow.WithMessageLimit(8))` configures the current-message attempts of ConsumeStream/TeeStream. ProduceStream has no input message and rejects nonempty message configuration. `flow.WithStreamSource(id, resumable)` declares source continuation capability, with the responsibilities described below.
+`flow.WithMessageHandling(flow.WithMessageRetry(3, 0), flow.WithMessageLimit(8))` configures current-message attempts for ConsumeStream and TeeStream. ProduceStream has no input message and rejects nonempty message configuration. Pass `flow.WithStreamSource(id, resumable)` to OpenStream, ProduceStream, or TeeStream to declare the writer's continuation capability. ConsumeStream rejects it during assembly.
 
 ## Manual NewNode, Receive, and Ack
 

@@ -144,8 +144,10 @@ func WithMaxRunning(n int) Option {
 //
 // 零参调用 = **没声明**（照旧继承）；`WithAspects(list...)` 传进空切片也是没声明。
 //
+// 创建选项时浅拷贝切面列表，闭包引用的业务状态仍由调用方管理。
 // 某一次运行想追加，用 `WithExecAspects`（追加在声明之后，更靠内）。
 func WithAspects(as ...Aspect) Option {
+	as = append([]Aspect(nil), as...)
 	return func(g *Graph) { g.aspects = append(g.aspects, as...) }
 }
 
@@ -183,7 +185,9 @@ func New(graphID, description string, opts ...Option) (*Graph, error) {
 		producer: make(map[string]source),
 	}
 	for _, o := range opts {
-		o(g)
+		if o != nil {
+			o(g)
+		}
 	}
 	return g, nil
 }

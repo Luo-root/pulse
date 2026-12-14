@@ -8,7 +8,7 @@ Pulse defines its sentinels, structured errors, and `NoValue` in `github.com/Luo
 
 | Error | Meaning | Next action |
 |---|---|---|
-| `ErrUndeclared` | Node accesses an undeclared key or writes outside Provides; host reads an undeclared or mistyped output | Check Requires/Provides or DeclareOutput and reuse the correct Key |
+| `ErrUndeclared` | A node accesses an undeclared key or writes outside Provides, or the host reads or subscribes to an undeclared or mistyped output | Check Requires/Provides or DeclareOutput. A zero key passed to SubscribeStream before startup also matches this error |
 | `ErrConflict` | A ready slot is written skipped, or a skipped slot is written ready | Choose one state per output; check whether Only is mixed with other writes |
 | `ErrDuplicateSource` | Two nodes produce one key, or an input port conflicts with an internal producer. YAML subgraph bindings use this sentinel as well | Keep one source and use different keys for independent results |
 | `ErrGraphStarted` | A sealed Graph was modified, or Start, SubscribeStream, or RestoreNodes was called after startup | Register subscriptions and restore plans before Start. Use a fresh Execution for another run |
@@ -80,7 +80,7 @@ Not every contract error has a public sentinel. Diagnose these from their stage 
 | Dependency or composition cycle | Change the structure; there is no Remove API, so rebuild an assembled cycle |
 | Child input omitted, bound twice, or wrong direction/type | Check In/Out/Fix against child ports |
 | Stream has no reader, independent readers, insufficient native quota, or lifecycle cycle | Add actual readers/pre-start host subscriptions, use TeeStream/FanOut, and adjust quotas/completion dependencies for native or managed semantics |
-| SubscribeStream receives a zero key or a key that does not match a declared managed root output | Check DeclareOutput and supply a key with the same name and type. After startup, registration returns ErrGraphStarted first |
+| A second subscription to the same output before startup | Reuse the first subscription. After startup, registration returns ErrGraphStarted first |
 | ReadOutput before finalization | Wait after successful Start; this error is not ErrGraphNotStarted |
 | YAML assembly, registry, or input resolution error | Check GraphID, uses, and name/type, then resolver and value types |
 | Checkpoint mode lacks scope/hooks, contains channels, or has an invalid restoration plan | Fix integration, values, or recovery sets; rejected startup restores nothing partially |

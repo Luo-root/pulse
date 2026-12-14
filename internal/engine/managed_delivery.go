@@ -67,6 +67,14 @@ func (d Delivery[T]) Ack() error {
 		return nil
 	}
 	active := ack.activeLocked()
+	// 本地显式确认不受取消限制。持状态锁时只尝试取门，遇到竞争先释放锁，
+	// 让等待路径照常归还额度并在取门后复核交付。
+	if active && s.checkpoint == nil && s.operation.tryLock() {
+		ack.confirmMessageLocked()
+		s.mu.Unlock()
+		s.operation.unlock()
+		return nil
+	}
 	rc := ack.operationContextLocked()
 	s.mu.Unlock()
 	if !active {
@@ -155,7 +163,7 @@ func (a *managedAck[T]) messageLock() streamLock { return a.stream.streamLock() 
 
 func (a *managedAck[T]) beginMessageCallback(rc *RunCtx) error {
 	s := a.stream
-	if err := rc.Context().Err(); err != nil {
+	if err := rc.exec.contextErr(rc.ctx); err != nil {
 		return err
 	}
 	// 只协调同一交付。此流的其他发送和确认可以与回调并行。

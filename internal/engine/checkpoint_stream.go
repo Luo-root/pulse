@@ -156,11 +156,14 @@ func (h *CheckpointStreamHooks) complete() bool {
 		h.OpenMessage != nil && h.FailMessage != nil && h.Finish != nil
 }
 
-// WithStreamSource 为 OpenStream 显式声明稳定来源及业务是否能按位置续读。
+// WithStreamSource 为 OpenStream、ProduceStream 或 TeeStream 的写端声明稳定来源及业务是否能按位置续读。
 // 可续读来源使用 SendAt 同步保存消息与外部游标，恢复后从 Position 继续。
 // 非可续读来源也会保存消息内容，可恢复 completed 来源的未确认尾部。
 func WithStreamSource(id string, resumable bool) StreamOption {
-	return func(c *streamConfig) { c.checkpointSource = CheckpointStreamSource{ID: id, Resumable: resumable} }
+	return func(c *streamConfig) {
+		c.sourceSet = true
+		c.checkpointSource = CheckpointStreamSource{ID: id, Resumable: resumable}
+	}
 }
 
 // StreamPosition 是最近一次可靠接纳的位置；Cursor 不深复制。

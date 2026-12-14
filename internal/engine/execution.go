@@ -705,8 +705,9 @@ func WithExecMaxRunning(n int) ExecOption {
 // WithExecAspects 给**这一次运行**追加图级切面：它们排在定义声明的那批**之后**
 // （更靠内），并照样继承给子执行环境。
 //
-// **是追加不是替换**：替换会让「这一次多加一个超时」变成「把这张图的图级切面全撤掉」，
-// 那不是调用方想要的。要撤掉继承来的那批，用定义上的 `WithoutAspects()`。
+// 创建选项时浅拷贝切面列表，闭包引用的业务状态仍由调用方管理。
+// 要撤掉继承来的切面，用定义上的 `WithoutAspects()`。
 func WithExecAspects(as ...Aspect) ExecOption {
+	as = append([]Aspect(nil), as...)
 	return func(c *execConfig) { c.aspects = append(c.aspects, as...) }
 }

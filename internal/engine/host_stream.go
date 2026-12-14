@@ -72,6 +72,7 @@ type StreamSubscription[T any] struct {
 // SubscribeStream 为本次执行登记实时读取者。键必须与已声明的受管流根出口同名同类型。
 // 同一出口每次执行只能登记一次，订阅者参与同一条流的单读取组校验。
 // 在 NewExecution 后、Start 前调用。执行启动后优先返回 fault.ErrGraphStarted。
+// 启动前，未声明或类型不符的出口返回包装 fault.ErrUndeclared 的错误。
 // 登记成功后才增加本次执行的宿主读取者。
 func SubscribeStream[T any](e *Execution, key Key[Stream[T]]) (*StreamSubscription[T], error) {
 	if e == nil || e.graph == nil {
@@ -88,7 +89,7 @@ func SubscribeStream[T any](e *Execution, key Key[Stream[T]]) (*StreamSubscripti
 		return nil, fault.ErrGraphStarted
 	}
 	if !e.graph.hasOutputPortLocked(ref) {
-		return nil, fmt.Errorf("pulse: %s is not a declared stream output of this execution", ref)
+		return nil, fmt.Errorf("pulse: %s is not a declared stream output of this execution: %w", ref, fault.ErrUndeclared)
 	}
 	if _, exists := e.hostReaders[ref.name]; exists {
 		return nil, fmt.Errorf("pulse: stream output %q already has a host subscriber", ref.name)
@@ -160,6 +161,33 @@ func (s *StreamSubscription[T]) Stop(ctx context.Context) error {
 	return stream.Stop(rc)
 }
 
+// 节点的读取随本层结束。宿主另有单次调用期限，且成功 Wait 后仍可读取 EOF。
+func (rc *RunCtx) streamReadErr() error {
+	if !rc.host {
+		return rc.exec.contextErr(rc.ctx)
+	}
+	// 宿主采样也可能取消单次调用。最后复核本次等待，优先返回它的错误。
+	execErr := rc.exec.hostStreamErr()
+	if err := rc.ctx.Err(); err != nil {
+		return err
+	}
+	return execErr
+}
+
+func (e *Execution) hostStreamErr() error {
+	// 宿主的 Err 可能重入执行对象，在锁外采样。只有成功 Wait 的清理取消可以豁免。
+	err := e.contextErr(e.ctx)
+	if err == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.done && e.err == nil {
+		return nil
+	}
+	return err
+}
+
 func (s *StreamSubscription[T]) readContext(ctx context.Context) (*RunCtx, func(), error) {
 	if s == nil || s.exec == nil {
 		return nil, nil, fmt.Errorf("pulse: nil stream subscription")
@@ -167,17 +195,11 @@ func (s *StreamSubscription[T]) readContext(ctx context.Context) (*RunCtx, func(
 	e := s.exec
 	e.mu.Lock()
 	started := e.started
-	// 与 Wait 的终态同眼采样，不能只等异步 AfterFunc 转发既有取消。
-	// 仅成功 Wait 的清理取消豁免；生产 completed 本身仍可能欠宿主确认。
-	var interrupted error
-	if started && !(e.done && e.err == nil) {
-		interrupted = e.ctx.Err()
-	}
 	e.mu.Unlock()
 	if !started {
 		return nil, nil, fault.ErrGraphNotStarted
 	}
-	if interrupted != nil {
+	if interrupted := e.hostStreamErr(); interrupted != nil {
 		return nil, nil, interrupted
 	}
 	if ctx == nil {

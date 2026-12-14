@@ -8,7 +8,7 @@ import (
 //go:generate go run ./scripts/genfacade.go
 
 // New 创建可复用的工作流定义。graphID 用于区分观测记录中的图，不能为空。
-// description 可留空。opts 设置图的默认运行策略，每次执行可单独覆盖。
+// description 可留空。opts 按顺序设置图的默认运行策略，忽略 nil 选项，每次执行可单独覆盖。
 func New(graphID, description string, opts ...flow.Option) (*flow.Graph, error) {
 	return engine.New(graphID, description, opts...)
 }

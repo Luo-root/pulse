@@ -115,8 +115,18 @@ func (rc *RunCtx) finishStreams(err error) error {
 }
 
 func (rc *RunCtx) finishStreamsResult(err error) error {
+	outputs, err := rc.streamResult(err)
+	for _, output := range outputs {
+		output.finish(err)
+	}
+	return err
+}
+
+// streamResult 按节点、消息操作、写端、读取义务的顺序确定所有出口的共同结论。
+// 普通执行随后关闭写端，可靠执行须等检查点确认后才能安装终态。
+func (rc *RunCtx) streamResult(err error) ([]streamLifecycle, error) {
 	if rc.streams == nil {
-		return err
+		return nil, err
 	}
 	err = rc.streams.classifyFailure(err)
 	outputs, operationErr := rc.streams.snapshot()
@@ -131,13 +141,7 @@ func (rc *RunCtx) finishStreamsResult(err error) error {
 			}
 		}
 	}
-	err = rc.finishStreamReaders(err)
-	// 先确定完整节点的共同结论，再终结各出口；不能先把第一条流关成成功，
-	// 随后才从另一条流发现这个实际写端早已失败。
-	for _, output := range outputs {
-		output.finish(err)
-	}
-	return err
+	return outputs, rc.finishStreamReaders(err)
 }
 
 // finishStreamReaders 共用于普通收尾和可靠 Commit 之前的判定，只记录读取端退出，

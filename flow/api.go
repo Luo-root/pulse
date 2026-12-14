@@ -1243,7 +1243,7 @@ type WaitReason = engine.WaitReason
 //	}
 type WaitState = engine.WaitState
 
-// StreamOption 配置流式辅助件（`Produce` / `Consume` / `Tee`）。
+// StreamOption 配置原生流和受管流。来源与缓冲属于写端，消息处理策略属于受管流读取端。
 //
 //	func(*streamConfig)
 type StreamOption = engine.StreamOption
@@ -1418,7 +1418,9 @@ type NodeShape = engine.NodeShape
 //	}
 type BindShape = engine.BindShape
 
-// EdgeShape 是一条节点间依赖边：`From` 必须先跑完，`To` 的 `Keys` 由它提供。
+// EdgeShape 表示 From 为 To 提供 Keys 中的数据。边只描述数据来源。
+// 例如，普通节点直接 Set 后，下游可能在上游返回前就读到值。
+// 若下游依赖某项副作用，应在副作用完成后再发布相应的键。
 //
 // 同一对节点之间只留**一条**边（哪怕喂了多条 Key），`Keys` 按下游 `Requires`
 // 的出现顺序列出全部；外部 `Seed` 不建边。
@@ -1680,7 +1682,7 @@ func SetMessageState[T any](rc *RunCtx, name string, value T) error {
 	return engine.SetMessageState[T](rc, name, value)
 }
 
-// WithStreamSource 为 OpenStream 显式声明稳定来源及业务是否能按位置续读。
+// WithStreamSource 为 OpenStream、ProduceStream 或 TeeStream 的写端声明稳定来源及业务是否能按位置续读。
 // 可续读来源使用 SendAt 同步保存消息与外部游标，恢复后从 Position 继续。
 // 非可续读来源也会保存消息内容，可恢复 completed 来源的未确认尾部。
 func WithStreamSource(id string, resumable bool) StreamOption {
@@ -1713,8 +1715,8 @@ func WithExecMaxRunning(n int) ExecOption {
 // WithExecAspects 给**这一次运行**追加图级切面：它们排在定义声明的那批**之后**
 // （更靠内），并照样继承给子执行环境。
 //
-// **是追加不是替换**：替换会让「这一次多加一个超时」变成「把这张图的图级切面全撤掉」，
-// 那不是调用方想要的。要撤掉继承来的那批，用定义上的 `WithoutAspects()`。
+// 创建选项时浅拷贝切面列表，闭包引用的业务状态仍由调用方管理。
+// 要撤掉继承来的切面，用定义上的 `WithoutAspects()`。
 func WithExecAspects(as ...Aspect) ExecOption {
 	return engine.WithExecAspects(as...)
 }
@@ -1773,6 +1775,7 @@ func WithMaxRunning(n int) Option {
 //
 // 零参调用 = **没声明**（照旧继承）；`WithAspects(list...)` 传进空切片也是没声明。
 //
+// 创建选项时浅拷贝切面列表，闭包引用的业务状态仍由调用方管理。
 // 某一次运行想追加，用 `WithExecAspects`（追加在声明之后，更靠内）。
 func WithAspects(as ...Aspect) Option {
 	return engine.WithAspects(as...)
@@ -1791,6 +1794,7 @@ func WithoutAspects() Option {
 // SubscribeStream 为本次执行登记实时读取者。键必须与已声明的受管流根出口同名同类型。
 // 同一出口每次执行只能登记一次，订阅者参与同一条流的单读取组校验。
 // 在 NewExecution 后、Start 前调用。执行启动后优先返回 fault.ErrGraphStarted。
+// 启动前，未声明或类型不符的出口返回包装 fault.ErrUndeclared 的错误。
 // 登记成功后才增加本次执行的宿主读取者。
 func SubscribeStream[T any](e *Execution, key Key[Stream[T]]) (*StreamSubscription[T], error) {
 	return engine.SubscribeStream[T](e, key)
@@ -2151,6 +2155,7 @@ func ProduceStream[T any](g *Graph, id, description string, out Key[Stream[T]],
 // 回调直接返回 ErrStreamStopped 可在成功确认当前消息后 Stop 本读取组；未处理消息只
 // 清理、不确认。包装后的停止错误仍是失败。回调内部不能直接 Stop（它在消息尝试内）。
 // 普通错误和取消原样返回；读取到 io.EOF 才正常结束。
+// WithStreamSource 和正数 WithBuffer 属于写端，在本节点装配时会被拒绝。
 func ConsumeStream[T any](g *Graph, id, description string, in Key[Stream[T]],
 	fn func(*RunCtx, T) error, opts ...StreamOption) error {
 	return engine.ConsumeStream[T](g, id, description, in, fn, opts...)
@@ -2164,7 +2169,8 @@ func ConsumeStream[T any](g *Graph, id, description string, in Key[Stream[T]],
 // 分支或来源的真实失败仍保留，不能用正常停止掩盖。
 //
 // 本节点是确定性消息变换，分支默认来源为 "tee/" + id + "/" + keyName，标为可续读：
-// 恢复依赖持久输入和消息原子提交，不保存闭包或调用栈。显式 WithStreamSource 保留原值。
+// 恢复依赖持久输入和消息原子提交，不保存闭包或调用栈。显式 WithStreamSource 保留原值，
+// 在检查点模式下打开写端时，空来源 ID 会被拒绝。
 // WithStreamAspects 进入普通 NewNode 链，WithMessageHandling 只控制每条输入的预算。
 func TeeStream[T any](g *Graph, id, description string, in Key[Stream[T]], outs []Key[Stream[T]],
 	opts ...StreamOption) error {

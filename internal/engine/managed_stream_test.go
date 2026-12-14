@@ -662,6 +662,136 @@ func TestManagedHostReceiveAfterExecutionCancellation(t *testing.T) {
 	}
 }
 
+func TestManagedCancelDuringHostSample(t *testing.T) {
+	writer, stream, rc, _ := managedTestEndpoint[int](t, 1)
+	rc.exec.hostCtx = &hostWithErrHook{Context: t.Context(), onErr: sync.OnceFunc(rc.exec.Cancel)}
+	if err := writer.Send(7); !errors.Is(err, context.Canceled) || stream.Snapshot().LastSequence != 0 {
+		t.Fatalf("Send=%v, stream=%+v", err, stream.Snapshot())
+	}
+}
+
+func TestManagedHostCancellationBeforeCapacityReturns(t *testing.T) {
+	writer, stream, writerRC, readerRC := managedTestEndpoint[int](t, 1)
+	// 只取消原始宿主域，固定派生域尚未收到通知的窗口。
+	host, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	writerRC.exec.hostCtx = host
+	managedTestOK(t, writer.Send(1))
+	delivery, err := stream.Receive(readerRC)
+	managedTestOK(t, err)
+	result := managedTestBlockedSend(t, writerRC, func() error { return writer.Send(2) })
+	cancel()
+	managedTestOK(t, delivery.Ack())
+	if err := managedTestResult(t, writerRC.ctx, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Send=%v", err)
+	}
+	if got := stream.Snapshot(); got.LastSequence != 1 || got.AckedThrough != 1 || got.InFlight != 0 {
+		t.Fatalf("stream=%+v", got)
+	}
+	if _, err := stream.Receive(readerRC); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Receive=%v", err)
+	}
+}
+
+func TestManagedStopRechecksHostAfterWaiting(t *testing.T) {
+	writer, stream, _, readerRC := managedTestEndpoint[int](t, 1)
+	host, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	readerRC.exec.hostCtx = host
+	managedTestOK(t, writer.Send(7))
+	managedTestOK(t, stream.state.operation.lock(nil))
+	result := managedTestBlockedSend(t, readerRC, func() error { return stream.Stop(readerRC) })
+	cancel()
+	stream.state.operation.unlock()
+	err := managedTestResult(t, readerRC.ctx, result)
+	if got := stream.Snapshot(); !errors.Is(err, context.Canceled) || got.Stopped || got.InFlight != 1 || got.AckedThrough != 0 {
+		t.Fatalf("Stop=%v, stream=%+v", err, got)
+	}
+}
+
+func TestManagedHostReadDuringDelayedCancellation(t *testing.T) {
+	for _, completed := range []bool{false, true} {
+		t.Run(fmt.Sprint(completed), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			host := delayedHostContext{Context: ctx, done: make(chan struct{}), release: make(chan struct{})}
+			defer close(host.release)
+			key := NewKey[Stream[int]]("output")
+			g := mustNew(t, host, "subscription")
+			managedTestOK(t, g.DeclareOutput(NewPort(key)))
+			managedTestOK(t, ProduceStream(g, "src", "", key, func(_ *RunCtx, w *StreamWriter[int]) error {
+				return w.Send(7)
+			}))
+			e, err := g.NewExecution(host, Inputs{})
+			managedTestOK(t, err)
+			defer e.Cancel()
+			defer time.AfterFunc(5*time.Second, e.Cancel).Stop()
+			sub, err := SubscribeStream(e, key)
+			managedTestOK(t, err)
+			managedTestOK(t, e.Start())
+			v, err := e.slotOf(key.asRef()).wait(e.ctx)
+			managedTestOK(t, err)
+			stream := v.(Stream[int])
+			waitCheckpointSignal(t, e.ctx, stream.Done())
+			if completed {
+				d, err := sub.Receive(t.Context())
+				managedTestOK(t, err)
+				managedTestOK(t, d.Ack())
+				managedTestOK(t, e.Wait())
+			}
+			cancel()
+			close(host.done)
+			_, err = sub.Receive(t.Context())
+			if completed {
+				if err != io.EOF {
+					t.Fatalf("after success: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, context.Canceled) || !errors.Is(sub.Stop(t.Context()), context.Canceled) || len(stream.state.queue) != 1 {
+				t.Fatalf("Receive=%v, stream=%+v", err, stream.Snapshot())
+			}
+			e.Cancel()
+			if err := e.Wait(); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Wait=%v", err)
+			}
+		})
+	}
+}
+
+func TestManagedHostCallCanceledDuringSample(t *testing.T) {
+	for _, operation := range []string{"Receive", "Stop"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx, e, sub := managedTestHostSubscription(t, func(_ *RunCtx, w *StreamWriter[int]) error {
+				return w.Send(7)
+			})
+			v, err := e.slotOf(sub.key.asRef()).wait(ctx)
+			managedTestOK(t, err)
+			stream := v.(Stream[int])
+			waitCheckpointSignal(t, ctx, stream.Done())
+			call, cancel := context.WithCancel(ctx)
+			defer cancel()
+			rc, release, err := sub.readContext(call)
+			managedTestOK(t, err)
+			defer release()
+			// 生产已经结束，只在本次操作即将接纳时取消它。执行本身保持健康。
+			e.hostCtx = &hostWithErrHook{Context: ctx, onErr: cancel}
+			if operation == "Receive" {
+				_, err = stream.Receive(rc)
+			} else {
+				err = stream.Stop(rc)
+			}
+			if !errors.Is(err, context.Canceled) || len(stream.state.queue) != 1 || stream.Snapshot().Stopped {
+				t.Fatalf("%s=%v, stream=%+v", operation, err, stream.Snapshot())
+			}
+			delivery, err := sub.Receive(ctx)
+			managedTestOK(t, err)
+			managedTestOK(t, delivery.Ack())
+			managedTestOK(t, e.Wait())
+		})
+	}
+}
+
 func TestManagedHostPreCanceledCallKeepsHealthyTail(t *testing.T) {
 	sent := make(chan struct{})
 	ctx, e, sub := managedTestHostSubscription(t, func(_ *RunCtx, writer *StreamWriter[int]) error {
@@ -1241,6 +1371,31 @@ func TestManagedStopRacesFinishWithBlockedSend(t *testing.T) {
 		if got := stream.Snapshot(); got.Terminal != StreamFailed || !errors.Is(got.Err, late) || got.InFlight != 0 {
 			t.Fatalf("Stop/finish hid failure or retained obligations: %+v", got)
 		}
+	}
+}
+
+func TestManagedAckContendedGatePreservesDelivery(t *testing.T) {
+	writer, stream, _, rc := managedTestEndpoint[int](t, 1)
+	pool := newLimiter(1)
+	rc.lease = &runLease{pool: pool}
+	managedTestOK(t, rc.lease.acquire(rc.ctx))
+	defer rc.lease.release()
+	managedTestOK(t, writer.Send(42))
+	delivery, err := stream.Receive(rc)
+	managedTestOK(t, err)
+	managedTestOK(t, stream.state.operation.lock(nil))
+	unlock := sync.OnceFunc(stream.state.operation.unlock)
+	defer unlock()
+	result := make(chan error, 1)
+	go func() { result <- delivery.Ack() }()
+	// 取到唯一额度证明 Ack 已经让位。持门期间仍能检查状态，消息尚未确认。
+	managedTestOK(t, pool.acquire(rc.ctx))
+	before := stream.Snapshot()
+	pool.release()
+	unlock()
+	managedTestOK(t, managedTestResult(t, rc.ctx, result))
+	if after := stream.Snapshot(); before.InFlight != 1 || before.AckedThrough != 0 || after.InFlight != 0 || after.AckedThrough != 1 {
+		t.Fatalf("before=%+v, after=%+v", before, after)
 	}
 }
 

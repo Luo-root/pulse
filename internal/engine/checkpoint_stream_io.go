@@ -21,7 +21,7 @@ func (w *StreamWriter[T]) sendCheckpointValue(value T, cursor any) error {
 		return s.checkpoint.exec.stopCheckpoint("append stream", err)
 	}
 	for {
-		if err := w.rc.Context().Err(); err != nil {
+		if err := w.rc.exec.contextErr(w.rc.ctx); err != nil {
 			return w.recordFailure(err)
 		}
 		s.mu.Lock()
@@ -179,7 +179,7 @@ func lockCheckpointStreamFinishes(rc *RunCtx) (func(), error) {
 }
 
 // installCheckpointStreamFinishes 在完整链确认之后、释放操作门之前安装写端终态。
-// 外层 finishStreams 随后仍做原有收尾，端点的 finish 按已安装事实幂等。
+// 已确认的节点随后直接沿用此结论。
 func installCheckpointStreamFinishes(rc *RunCtx, err error) {
 	outputs, _ := rc.streams.snapshot()
 	for _, output := range outputs {
@@ -201,25 +201,4 @@ func checkpointFinishes(rc *RunCtx, err error) []CheckpointStreamFinish {
 		}
 	}
 	return records
-}
-
-// checkpointChainResult 先确定完整链及读取义务的结论，不开放写端终态。
-// finishStreams 在可靠确认后做本地收尾；重复读取退出检查按端点幂等。
-func checkpointChainResult(rc *RunCtx, err error) error {
-	if rc.streams == nil {
-		return err
-	}
-	err = rc.streams.classifyFailure(err)
-	outputs, operationErr := rc.streams.snapshot()
-	if err == nil || isSkipped(err) {
-		if operationErr != nil {
-			err = rc.streams.classifyFailure(operationErr)
-		}
-		for _, output := range outputs {
-			if cause := output.failure(); cause != nil && (err == nil || isSkipped(err)) {
-				err = rc.streams.classifyFailure(cause)
-			}
-		}
-	}
-	return rc.finishStreamReaders(err)
 }

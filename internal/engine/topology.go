@@ -184,7 +184,9 @@ func (c mountChain) String() string {
 	return strings.Join(ids, " -> ")
 }
 
-// EdgeShape 是一条节点间依赖边：`From` 必须先跑完，`To` 的 `Keys` 由它提供。
+// EdgeShape 表示 From 为 To 提供 Keys 中的数据。边只描述数据来源。
+// 例如，普通节点直接 Set 后，下游可能在上游返回前就读到值。
+// 若下游依赖某项副作用，应在副作用完成后再发布相应的键。
 //
 // 同一对节点之间只留**一条**边（哪怕喂了多条 Key），`Keys` 按下游 `Requires`
 // 的出现顺序列出全部；外部 `Seed` 不建边。
@@ -446,7 +448,7 @@ type depGraph struct {
 
 // depGraphLocked 推导节点间依赖边。调用方持 g.mu。
 //
-// 建边判据：N 的某条 `Requires` 由节点 M 提供 → 边 M → N（M 必须先跑完）。
+// N 的某条 Requires 由节点 M 提供时，建立数据依赖边 M → N。
 // 来源**不是节点**的 Key 不建边：声明过的入口由这一次运行的输入喂（它不是「上游
 // 节点」），零值按「没有来源」处理。自环不可能出现——`Requires` 与 `Provides`
 // 同名的节点在 `Add` 就被拒。

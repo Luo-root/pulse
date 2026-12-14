@@ -103,6 +103,45 @@ func (e *nodePanicError) Unwrap() error {
 	return cause
 }
 
+// 切面归因在重试决策和可靠失败确认前完成。观察者只接收结论，不能改变错误链。
+type aspectResult struct {
+	err    error
+	reason NodeFinishReason
+}
+
+func (rc *RunCtx) classifyAspect(err error) aspectResult {
+	if err == nil {
+		return aspectResult{reason: NodeCompleted}
+	}
+	result := aspectResult{reason: NodeFailed}
+	result.err = inspectNodeError(func() error {
+		reason := finishReason(err)
+		// 本层 Cancel 也用于清理。只有执行域中断、外层时限到期或已锁存的取消
+		// 来源才能证明是控制取消，独立 RPC 返回的上下文错误仍属业务失败。
+		if reason == NodeCanceled && rc.exec.contextErr(rc.exec.ctx) == nil &&
+			rc.ctx.Err() != context.DeadlineExceeded && !isExecutionCancellation(err) {
+			reason = NodeFailed
+		}
+		result.reason = reason
+		return err
+	})
+	return result
+}
+
+// 内置切面的 next 已就地隔离业务 panic，控制层自身的检查异常须断开故障错误链。
+func (rc *RunCtx) runControl(o aspectObservation, run func(*RunCtx) error) error {
+	return rc.runAspect(o, func(rc *RunCtx) error {
+		return inspectNodeError(func() error { return run(rc) })
+	})
+}
+
+func (rc *RunCtx) runAspect(o aspectObservation, run func(*RunCtx) error) error {
+	result := rc.classifyAspect(invokeNode(rc, run))
+	o.finishAttempt(result) // 控制层异常退出时，补齐已经开始的尝试。
+	o.emit(AspectEvent{Phase: AspectFinished, Reason: result.reason, Err: result.err, Duration: time.Since(o.start), Timeout: o.base.Timeout})
+	return result.err
+}
+
 // Timeout 限制节点（含等数据）的总时长；超时取消本层 ctx。
 //
 // 超时是**协作式**的：到期后先取消本层 ctx，再等内层返回（内层不看 ctx 时
@@ -115,7 +154,7 @@ func Timeout(d time.Duration) Aspect {
 		o, rc := beginAspect(rc, AspectTimeout, "", 0)
 		o.base.Timeout = d
 		o.emit(AspectEvent{Phase: AspectStarted, Timeout: d})
-		return o.runControl(rc, func(rc *RunCtx) error {
+		return rc.runControl(o, func(rc *RunCtx) error {
 			child := rc.Fork()
 			defer child.Cancel() // deadline 子层结束不等于释放 Fork 在父 ctx 上的注册
 			timeoutErr := fmt.Errorf("pulse: node %s timeout after %s", rc.NodeID(), d)
@@ -217,7 +256,7 @@ func (p RetryPolicy) Aspect() Aspect {
 	return func(rc *RunCtx, next func(*RunCtx) error) error {
 		o, rc := beginAspect(rc, AspectRetry, "", p.Attempts)
 		o.emit(AspectEvent{Phase: AspectStarted})
-		return o.runControl(rc, func(rc *RunCtx) error {
+		return rc.runControl(o, func(rc *RunCtx) error {
 			if rc.exec.checkpoint != nil {
 				if err := p.checkCheckpoint(rc.exec); err != nil {
 					return err
@@ -230,36 +269,21 @@ func (p RetryPolicy) Aspect() Aspect {
 				prev := rc.writes
 				ws := &writeSet{outer: prev}
 				rc.writes = ws
-				if o.obs != nil {
-					rc.aspectAttempt = i
-				}
 				a := CheckpointAttempt{Index: i, Resumed: &resumed}
-				if i > 1 {
-					o.attempt(AspectRetrying, a, "", nil, time.Time{})
-				}
-				start := time.Now()
-				o.attempt(AspectAttemptStarted, a, "", nil, time.Time{})
+				o.startAttempt(rc, a, "", i-1)
 				err := next(rc)
 				rc.writes = prev
 
-				// 成功或正常 skip 提交前，检查 Retry 本层的取消状态。
-				if err == nil || isSkipped(err) {
-					if ctxErr := rc.exec.contextErr(rc.ctx); ctxErr != nil {
-						err = &executionCancellation{cause: ctxErr}
-					} else if cerr := ws.commit(rc.exec); cerr != nil {
-						err = cerr
-					}
-					return o.attempt(AspectAttemptFinished, a, "", err, start)
+				result, done := rc.finishRetryAttempt(ws, err)
+				o.finishAttempt(result)
+				if done || isCheckpointFailure(result.err) || rc.exec.contextErr(rc.ctx) != nil {
+					return result.err
 				}
-				err = o.attempt(AspectAttemptFinished, a, "", err, start)
-				if isCheckpointFailure(err) || rc.exec.contextErr(rc.ctx) != nil {
-					return err
-				}
-				delay, stop := p.next(i, err)
+				delay, stop := p.next(i, result.err)
 				if stop != nil {
 					return stop
 				}
-				if werr := o.backoff(rc, a, "", delay); werr != nil {
+				if werr := rc.waitRetry(o, a, "", delay); werr != nil {
 					return werr
 				}
 				// 退避计时结束后，观察回调仍可能在返回前取消本层。
@@ -269,4 +293,44 @@ func (p RetryPolicy) Aspect() Aspect {
 			}
 		})
 	}
+}
+
+// 普通与检查点 Retry 共用尝试边界。成功或跳过才进入提交路径，一旦进入就
+// 结束本层 Retry（done），包括提交前取消和写集提交失败。
+func (rc *RunCtx) finishRetryAttempt(ws *writeSet, err error) (result aspectResult, done bool) {
+	result = rc.classifyAspect(err)
+	if result.reason != NodeCompleted && result.reason != NodeSkipped {
+		return result, false
+	}
+	if ctxErr := rc.exec.contextErr(rc.ctx); ctxErr != nil {
+		return rc.classifyAspect(&executionCancellation{cause: ctxErr}), true
+	}
+	if cerr := ws.commit(rc.exec); cerr != nil {
+		return rc.classifyAspect(cerr), true
+	}
+	return result, true
+}
+
+func (rc *RunCtx) waitRetry(o aspectObservation, a CheckpointAttempt, parent string, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
+	start := time.Now()
+	// 延迟与尝试身份同源，但等待结束不是下一次分配成功的承诺。
+	e := AspectEvent{Phase: AspectBackoffStarted, Attempt: a.Index, Scope: a.Scope, ParentScope: parent, Origin: a.origin(), Delay: delay}
+	o.emit(e)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	end := rc.beginWait(WaitRetry, "node")
+	var err error
+	select {
+	case <-timer.C:
+	case <-rc.ctx.Done():
+		err = rc.ctx.Err()
+	}
+	end()
+	result := rc.classifyAspect(err)
+	e.Phase, e.Reason, e.Err, e.Duration = AspectBackoffFinished, result.reason, result.err, time.Since(start)
+	o.emit(e)
+	return result.err
 }

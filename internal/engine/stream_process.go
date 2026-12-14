@@ -247,7 +247,7 @@ func stageMessageValue[T any](rc *RunCtx, s *managedStream[T], value T) (bool, e
 	if !m.active || rc.writes != m.writes {
 		return true, m.fail(fmt.Errorf("pulse: Send: only the active message write set can stage stream output; ordinary Retry is not allowed"))
 	}
-	if err := rc.Context().Err(); err != nil {
+	if err := rc.exec.contextErr(rc.ctx); err != nil {
 		return true, m.fail(err)
 	}
 	if &s.mu == m.input {

@@ -103,6 +103,10 @@ func ProduceStream[T any](g *Graph, id, description string, out Key[Stream[T]],
 		if err != nil {
 			return err
 		}
+		// 可靠 Open 已确认并发布端点，等待期间的取消仍应阻止新的生产回调。
+		if err := rc.exec.contextErr(rc.ctx); err != nil {
+			return err
+		}
 		err = fn(rc, writer)
 		if err == fault.ErrStreamStopped && streamWriterStopped(writer) {
 			return nil
@@ -119,6 +123,7 @@ func ProduceStream[T any](g *Graph, id, description string, out Key[Stream[T]],
 // 回调直接返回 ErrStreamStopped 可在成功确认当前消息后 Stop 本读取组；未处理消息只
 // 清理、不确认。包装后的停止错误仍是失败。回调内部不能直接 Stop（它在消息尝试内）。
 // 普通错误和取消原样返回；读取到 io.EOF 才正常结束。
+// WithStreamSource 和正数 WithBuffer 属于写端，在本节点装配时会被拒绝。
 func ConsumeStream[T any](g *Graph, id, description string, in Key[Stream[T]],
 	fn func(*RunCtx, T) error, opts ...StreamOption) error {
 	if g == nil {
@@ -133,6 +138,9 @@ func ConsumeStream[T any](g *Graph, id, description string, in Key[Stream[T]],
 	cfg := newStreamConfig(opts)
 	if cfg.buf > 0 {
 		return fmt.Errorf("pulse: ConsumeStream %q: WithBuffer(%d) is only supported by ProduceStream / TeeStream; ConsumeStream does not create a buffer", id, cfg.buf)
+	}
+	if cfg.sourceSet {
+		return streamSourceOptionError(id)
 	}
 	cfg.messageOptions = append([]MessageOption(nil), cfg.messageOptions...)
 	node := NewNode(id, description, Requires(in), nil, func(rc *RunCtx) error {
@@ -176,7 +184,8 @@ func ConsumeStream[T any](g *Graph, id, description string, in Key[Stream[T]],
 // 分支或来源的真实失败仍保留，不能用正常停止掩盖。
 //
 // 本节点是确定性消息变换，分支默认来源为 "tee/" + id + "/" + keyName，标为可续读：
-// 恢复依赖持久输入和消息原子提交，不保存闭包或调用栈。显式 WithStreamSource 保留原值。
+// 恢复依赖持久输入和消息原子提交，不保存闭包或调用栈。显式 WithStreamSource 保留原值，
+// 在检查点模式下打开写端时，空来源 ID 会被拒绝。
 // WithStreamAspects 进入普通 NewNode 链，WithMessageHandling 只控制每条输入的预算。
 func TeeStream[T any](g *Graph, id, description string, in Key[Stream[T]], outs []Key[Stream[T]],
 	opts ...StreamOption) error {
@@ -200,7 +209,7 @@ func TeeStream[T any](g *Graph, id, description string, in Key[Stream[T]], outs 
 		writers := make([]*StreamWriter[T], len(outs))
 		for i, out := range outs {
 			branch := cfg
-			if branch.checkpointSource == (CheckpointStreamSource{}) {
+			if !branch.sourceSet {
 				branch.checkpointSource = CheckpointStreamSource{ID: "tee/" + id + "/" + out.asRef().name, Resumable: true}
 			}
 			writers[i], err = OpenStream(rc, out, streamOpenOption(branch))
